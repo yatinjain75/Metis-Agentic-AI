@@ -46,46 +46,44 @@ interface LocalAuthDbData {
 const AUTH_STORAGE_DIR = path.resolve(process.cwd(), "storage", "auth");
 const AUTH_STORAGE_FILE = path.join(AUTH_STORAGE_DIR, "accounts.json");
 
+function createEmptyStore(): LocalAuthDbData {
+  return {
+    nextUserId: 1,
+    users: [],
+    otps: {},
+    chats: {},
+    memories: {},
+    workspaces: {},
+  };
+}
+
 function readStore(): LocalAuthDbData {
   if (!fs.existsSync(AUTH_STORAGE_DIR)) {
     fs.mkdirSync(AUTH_STORAGE_DIR, { recursive: true });
   }
   if (!fs.existsSync(AUTH_STORAGE_FILE)) {
-    return {
-      nextUserId: 1,
-      users: [],
-      otps: {},
-      chats: {},
-      memories: {},
-      workspaces: {},
-    };
+    return createEmptyStore();
   }
   try {
     const raw = fs.readFileSync(AUTH_STORAGE_FILE, "utf8");
     const parsed = JSON.parse(raw) as Partial<LocalAuthDbData>;
+    const empty = createEmptyStore();
     return {
-      nextUserId: Number(parsed.nextUserId) || 1,
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      otps: parsed.otps && typeof parsed.otps === "object" ? parsed.otps : {},
-      chats: parsed.chats && typeof parsed.chats === "object" ? parsed.chats : {},
+      nextUserId: Number(parsed.nextUserId) || empty.nextUserId,
+      users: Array.isArray(parsed.users) ? parsed.users : empty.users,
+      otps: parsed.otps && typeof parsed.otps === "object" ? parsed.otps : empty.otps,
+      chats: parsed.chats && typeof parsed.chats === "object" ? parsed.chats : empty.chats,
       memories:
         parsed.memories && typeof parsed.memories === "object"
           ? parsed.memories
-          : {},
+          : empty.memories,
       workspaces:
         parsed.workspaces && typeof parsed.workspaces === "object"
           ? parsed.workspaces
-          : {},
+          : empty.workspaces,
     };
   } catch {
-    return {
-      nextUserId: 1,
-      users: [],
-      otps: {},
-      chats: {},
-      memories: {},
-      workspaces: {},
-    };
+    return createEmptyStore();
   }
 }
 
@@ -117,33 +115,15 @@ function toPublic(u: LocalStoredUser): PublicUserProfile {
   };
 }
 
-function makeUniqueUsername(
+export type SyncUsernamePicker = (seed: string, taken: Set<string>) => string;
+
+function pickUsernameForStore(
   data: LocalAuthDbData,
   seed: string,
-  reservedSet: Set<string>
+  pickUsername: SyncUsernamePicker
 ): string {
-  const baseSlug = String(seed || "user")
-    .trim()
-    .toLowerCase()
-    .replace(/@.*$/, "")
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 18);
-  const safeBase =
-    baseSlug.length >= 3 && !reservedSet.has(baseSlug)
-      ? baseSlug
-      : `user_${baseSlug || "metis"}`.slice(0, 18);
-
   const taken = new Set(data.users.map((u) => u.username.toLowerCase()));
-  for (let i = 0; i < 12; i++) {
-    const suffix =
-      i === 0
-        ? String(crypto.randomInt(100, 9999))
-        : crypto.randomBytes(3).toString("hex");
-    const candidate = `${safeBase}_${suffix}`.slice(0, 30);
-    if (!taken.has(candidate)) return candidate;
-  }
-  return `metis_${crypto.randomBytes(5).toString("hex")}`;
+  return pickUsername(seed, taken);
 }
 
 export function localIsUsernameAvailable(
@@ -163,7 +143,7 @@ export function localGetOrCreateUser(
   email: string,
   displayName: string,
   authProvider: string,
-  reservedSet: Set<string>
+  pickUsername: SyncUsernamePicker
 ): PublicUserProfile {
   const data = readStore();
   const cleanEmail = email.trim().toLowerCase();
@@ -174,10 +154,10 @@ export function localGetOrCreateUser(
   if (existing) {
     existing.email = cleanEmail;
     if (!existing.username) {
-      existing.username = makeUniqueUsername(
+      existing.username = pickUsernameForStore(
         data,
         cleanName || cleanEmail,
-        reservedSet
+        pickUsername
       );
     }
     existing.emailVerified = true;
@@ -190,7 +170,7 @@ export function localGetOrCreateUser(
     id: data.nextUserId++,
     uid,
     email: cleanEmail,
-    username: makeUniqueUsername(data, cleanName || cleanEmail, reservedSet),
+    username: pickUsernameForStore(data, cleanName || cleanEmail, pickUsername),
     displayName: cleanName || cleanEmail.split("@")[0] || "Metis User",
     passwordHash: null,
     authProvider,
@@ -287,7 +267,7 @@ export function localDeleteEmailOtp(email: string): void {
 
 export function localCreateOrResumeOtpSignupUser(
   params: { email: string; displayName?: string; roleTitle?: string },
-  reservedSet: Set<string>
+  pickUsername: SyncUsernamePicker
 ): PublicUserProfile {
   const data = readStore();
   const cleanEmail = params.email.trim().toLowerCase();
@@ -301,10 +281,10 @@ export function localCreateOrResumeOtpSignupUser(
   const existing = data.users.find((u) => u.email === cleanEmail);
   if (existing) {
     if (!existing.username) {
-      existing.username = makeUniqueUsername(
+      existing.username = pickUsernameForStore(
         data,
         cleanName || cleanEmail,
-        reservedSet
+        pickUsername
       );
     }
     if (!existing.displayName) existing.displayName = cleanName;
@@ -319,7 +299,7 @@ export function localCreateOrResumeOtpSignupUser(
     id: data.nextUserId++,
     uid: `email_${crypto.randomUUID()}`,
     email: cleanEmail,
-    username: makeUniqueUsername(data, cleanName || cleanEmail, reservedSet),
+    username: pickUsernameForStore(data, cleanName || cleanEmail, pickUsername),
     displayName: cleanName,
     passwordHash: null,
     authProvider: "email",
@@ -339,17 +319,17 @@ export function localCreateOrResumeOtpSignupUser(
 
 export function localMarkOtpLoginSuccess(
   email: string,
-  reservedSet: Set<string>
+  pickUsername: SyncUsernamePicker
 ): PublicUserProfile | null {
   const data = readStore();
   const cleanEmail = email.trim().toLowerCase();
   const existing = data.users.find((u) => u.email === cleanEmail);
   if (!existing) return null;
   if (!existing.username) {
-    existing.username = makeUniqueUsername(
+    existing.username = pickUsernameForStore(
       data,
       existing.displayName || existing.email,
-      reservedSet
+      pickUsername
     );
   }
   existing.emailVerified = true;

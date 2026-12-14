@@ -218,40 +218,37 @@ import fs from "fs";
 import path from "path";
 var AUTH_STORAGE_DIR = path.resolve(process.cwd(), "storage", "auth");
 var AUTH_STORAGE_FILE = path.join(AUTH_STORAGE_DIR, "accounts.json");
+function createEmptyStore() {
+  return {
+    nextUserId: 1,
+    users: [],
+    otps: {},
+    chats: {},
+    memories: {},
+    workspaces: {}
+  };
+}
 function readStore() {
   if (!fs.existsSync(AUTH_STORAGE_DIR)) {
     fs.mkdirSync(AUTH_STORAGE_DIR, { recursive: true });
   }
   if (!fs.existsSync(AUTH_STORAGE_FILE)) {
-    return {
-      nextUserId: 1,
-      users: [],
-      otps: {},
-      chats: {},
-      memories: {},
-      workspaces: {}
-    };
+    return createEmptyStore();
   }
   try {
     const raw = fs.readFileSync(AUTH_STORAGE_FILE, "utf8");
     const parsed = JSON.parse(raw);
+    const empty = createEmptyStore();
     return {
-      nextUserId: Number(parsed.nextUserId) || 1,
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      otps: parsed.otps && typeof parsed.otps === "object" ? parsed.otps : {},
-      chats: parsed.chats && typeof parsed.chats === "object" ? parsed.chats : {},
-      memories: parsed.memories && typeof parsed.memories === "object" ? parsed.memories : {},
-      workspaces: parsed.workspaces && typeof parsed.workspaces === "object" ? parsed.workspaces : {}
+      nextUserId: Number(parsed.nextUserId) || empty.nextUserId,
+      users: Array.isArray(parsed.users) ? parsed.users : empty.users,
+      otps: parsed.otps && typeof parsed.otps === "object" ? parsed.otps : empty.otps,
+      chats: parsed.chats && typeof parsed.chats === "object" ? parsed.chats : empty.chats,
+      memories: parsed.memories && typeof parsed.memories === "object" ? parsed.memories : empty.memories,
+      workspaces: parsed.workspaces && typeof parsed.workspaces === "object" ? parsed.workspaces : empty.workspaces
     };
   } catch {
-    return {
-      nextUserId: 1,
-      users: [],
-      otps: {},
-      chats: {},
-      memories: {},
-      workspaces: {}
-    };
+    return createEmptyStore();
   }
 }
 function writeStore(data) {
@@ -280,16 +277,9 @@ function toPublic(u) {
     createdAt: u.createdAt
   };
 }
-function makeUniqueUsername(data, seed, reservedSet) {
-  const baseSlug = String(seed || "user").trim().toLowerCase().replace(/@.*$/, "").replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 18);
-  const safeBase = baseSlug.length >= 3 && !reservedSet.has(baseSlug) ? baseSlug : `user_${baseSlug || "metis"}`.slice(0, 18);
+function pickUsernameForStore(data, seed, pickUsername) {
   const taken = new Set(data.users.map((u) => u.username.toLowerCase()));
-  for (let i = 0; i < 12; i++) {
-    const suffix = i === 0 ? String(crypto.randomInt(100, 9999)) : crypto.randomBytes(3).toString("hex");
-    const candidate = `${safeBase}_${suffix}`.slice(0, 30);
-    if (!taken.has(candidate)) return candidate;
-  }
-  return `metis_${crypto.randomBytes(5).toString("hex")}`;
+  return pickUsername(seed, taken);
 }
 function localIsUsernameAvailable(normalized, excludeUid) {
   const data = readStore();
@@ -297,7 +287,7 @@ function localIsUsernameAvailable(normalized, excludeUid) {
     (u) => u.username.toLowerCase() === normalized && (!excludeUid || u.uid !== excludeUid)
   );
 }
-function localGetOrCreateUser(uid, email, displayName, authProvider, reservedSet) {
+function localGetOrCreateUser(uid, email, displayName, authProvider, pickUsername) {
   const data = readStore();
   const cleanEmail = email.trim().toLowerCase();
   const cleanName = displayName.trim().slice(0, 120);
@@ -306,10 +296,10 @@ function localGetOrCreateUser(uid, email, displayName, authProvider, reservedSet
   if (existing) {
     existing.email = cleanEmail;
     if (!existing.username) {
-      existing.username = makeUniqueUsername(
+      existing.username = pickUsernameForStore(
         data,
         cleanName || cleanEmail,
-        reservedSet
+        pickUsername
       );
     }
     existing.emailVerified = true;
@@ -321,7 +311,7 @@ function localGetOrCreateUser(uid, email, displayName, authProvider, reservedSet
     id: data.nextUserId++,
     uid,
     email: cleanEmail,
-    username: makeUniqueUsername(data, cleanName || cleanEmail, reservedSet),
+    username: pickUsernameForStore(data, cleanName || cleanEmail, pickUsername),
     displayName: cleanName || cleanEmail.split("@")[0] || "Metis User",
     passwordHash: null,
     authProvider,
@@ -393,7 +383,7 @@ function localDeleteEmailOtp(email) {
     writeStore(data);
   }
 }
-function localCreateOrResumeOtpSignupUser(params, reservedSet) {
+function localCreateOrResumeOtpSignupUser(params, pickUsername) {
   const data = readStore();
   const cleanEmail = params.email.trim().toLowerCase();
   const cleanName = (params.displayName || "").trim().slice(0, 120) || cleanEmail.split("@")[0] || "Metis User";
@@ -402,10 +392,10 @@ function localCreateOrResumeOtpSignupUser(params, reservedSet) {
   const existing = data.users.find((u) => u.email === cleanEmail);
   if (existing) {
     if (!existing.username) {
-      existing.username = makeUniqueUsername(
+      existing.username = pickUsernameForStore(
         data,
         cleanName || cleanEmail,
-        reservedSet
+        pickUsername
       );
     }
     if (!existing.displayName) existing.displayName = cleanName;
@@ -419,7 +409,7 @@ function localCreateOrResumeOtpSignupUser(params, reservedSet) {
     id: data.nextUserId++,
     uid: `email_${crypto.randomUUID()}`,
     email: cleanEmail,
-    username: makeUniqueUsername(data, cleanName || cleanEmail, reservedSet),
+    username: pickUsernameForStore(data, cleanName || cleanEmail, pickUsername),
     displayName: cleanName,
     passwordHash: null,
     authProvider: "email",
@@ -436,16 +426,16 @@ function localCreateOrResumeOtpSignupUser(params, reservedSet) {
   writeStore(data);
   return toPublic(created);
 }
-function localMarkOtpLoginSuccess(email, reservedSet) {
+function localMarkOtpLoginSuccess(email, pickUsername) {
   const data = readStore();
   const cleanEmail = email.trim().toLowerCase();
   const existing = data.users.find((u) => u.email === cleanEmail);
   if (!existing) return null;
   if (!existing.username) {
-    existing.username = makeUniqueUsername(
+    existing.username = pickUsernameForStore(
       data,
       existing.displayName || existing.email,
-      reservedSet
+      pickUsername
     );
   }
   existing.emailVerified = true;
@@ -655,17 +645,30 @@ function assertSqlReady() {
     );
   }
 }
-async function generateUniqueUsername(seed) {
-  assertSqlReady();
+function buildUsernameCandidates(seed) {
   const baseSlug = String(seed || "user").trim().toLowerCase().replace(/@.*$/, "").replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 18);
   const safeBase = baseSlug.length >= 3 && !RESERVED_USERNAMES.has(baseSlug) ? baseSlug : `user_${baseSlug || "metis"}`.slice(0, 18);
+  const candidates = [];
   for (let attempt = 0; attempt < 12; attempt++) {
     const suffix = attempt === 0 ? String(crypto2.randomInt(100, 9999)) : crypto2.randomBytes(3).toString("hex");
-    const candidate = `${safeBase}_${suffix}`.slice(0, 30);
+    candidates.push(`${safeBase}_${suffix}`.slice(0, 30));
+  }
+  candidates.push(`metis_${crypto2.randomBytes(5).toString("hex")}`);
+  return candidates;
+}
+function pickUniqueUsernameSync(seed, taken) {
+  const candidates = buildUsernameCandidates(seed);
+  return candidates.find((c) => !taken.has(c)) ?? candidates[candidates.length - 1];
+}
+async function generateUniqueUsername(seed) {
+  assertSqlReady();
+  const candidates = buildUsernameCandidates(seed);
+  for (let i = 0; i < candidates.length - 1; i++) {
+    const candidate = candidates[i];
     const taken = await db.select({ id: users.id }).from(users).where(eq(users.username, candidate)).limit(1);
     if (taken.length === 0) return candidate;
   }
-  return `metis_${crypto2.randomBytes(5).toString("hex")}`;
+  return candidates[candidates.length - 1];
 }
 async function isUsernameAvailable(rawUsername, excludeUid) {
   const check = validateUsernameFormat(rawUsername);
@@ -698,7 +701,7 @@ async function isUsernameAvailable(rawUsername, excludeUid) {
 }
 async function getOrCreateUser(uid, email, displayName = "", authProvider = "google") {
   if (useLocalAccountStore()) {
-    return localGetOrCreateUser(uid, email, displayName, authProvider, RESERVED_USERNAMES);
+    return localGetOrCreateUser(uid, email, displayName, authProvider, pickUniqueUsernameSync);
   }
   assertSqlReady();
   try {
@@ -871,7 +874,7 @@ async function deleteEmailOtpChallenge(email) {
 }
 async function createOrResumeOtpSignupUser(params) {
   if (useLocalAccountStore()) {
-    return localCreateOrResumeOtpSignupUser(params, RESERVED_USERNAMES);
+    return localCreateOrResumeOtpSignupUser(params, pickUniqueUsernameSync);
   }
   assertSqlReady();
   const cleanEmail = params.email.trim().toLowerCase();
@@ -916,7 +919,7 @@ async function createOrResumeOtpSignupUser(params) {
 }
 async function markOtpLoginSuccess(email) {
   if (useLocalAccountStore()) {
-    return localMarkOtpLoginSuccess(email, RESERVED_USERNAMES);
+    return localMarkOtpLoginSuccess(email, pickUniqueUsernameSync);
   }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();

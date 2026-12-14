@@ -183,8 +183,7 @@ function assertSqlReady(): void {
   }
 }
 
-export async function generateUniqueUsername(seed: string): Promise<string> {
-  assertSqlReady();
+function buildUsernameCandidates(seed: string): string[] {
   const baseSlug = String(seed || "user")
     .trim()
     .toLowerCase()
@@ -198,12 +197,28 @@ export async function generateUniqueUsername(seed: string): Promise<string> {
       ? baseSlug
       : `user_${baseSlug || "metis"}`.slice(0, 18);
 
+  const candidates: string[] = [];
   for (let attempt = 0; attempt < 12; attempt++) {
     const suffix =
       attempt === 0
         ? String(crypto.randomInt(100, 9999))
         : crypto.randomBytes(3).toString("hex");
-    const candidate = `${safeBase}_${suffix}`.slice(0, 30);
+    candidates.push(`${safeBase}_${suffix}`.slice(0, 30));
+  }
+  candidates.push(`metis_${crypto.randomBytes(5).toString("hex")}`);
+  return candidates;
+}
+
+function pickUniqueUsernameSync(seed: string, taken: Set<string>): string {
+  const candidates = buildUsernameCandidates(seed);
+  return candidates.find((c) => !taken.has(c)) ?? candidates[candidates.length - 1];
+}
+
+export async function generateUniqueUsername(seed: string): Promise<string> {
+  assertSqlReady();
+  const candidates = buildUsernameCandidates(seed);
+  for (let i = 0; i < candidates.length - 1; i++) {
+    const candidate = candidates[i];
     const taken = await db
       .select({ id: users.id })
       .from(users)
@@ -211,8 +226,7 @@ export async function generateUniqueUsername(seed: string): Promise<string> {
       .limit(1);
     if (taken.length === 0) return candidate;
   }
-
-  return `metis_${crypto.randomBytes(5).toString("hex")}`;
+  return candidates[candidates.length - 1];
 }
 
 export async function isUsernameAvailable(
@@ -265,7 +279,7 @@ export async function getOrCreateUser(
   authProvider = "google"
 ): Promise<PublicUserProfile> {
   if (useLocalAccountStore()) {
-    return localGetOrCreateUser(uid, email, displayName, authProvider, RESERVED_USERNAMES);
+    return localGetOrCreateUser(uid, email, displayName, authProvider, pickUniqueUsernameSync);
   }
   assertSqlReady();
   try {
@@ -578,7 +592,7 @@ export async function createOrResumeOtpSignupUser(params: {
   roleTitle?: string;
 }): Promise<PublicUserProfile> {
   if (useLocalAccountStore()) {
-    return localCreateOrResumeOtpSignupUser(params, RESERVED_USERNAMES);
+    return localCreateOrResumeOtpSignupUser(params, pickUniqueUsernameSync);
   }
   assertSqlReady();
   const cleanEmail = params.email.trim().toLowerCase();
@@ -645,7 +659,7 @@ export async function markOtpLoginSuccess(
   email: string
 ): Promise<PublicUserProfile | null> {
   if (useLocalAccountStore()) {
-    return localMarkOtpLoginSuccess(email, RESERVED_USERNAMES);
+    return localMarkOtpLoginSuccess(email, pickUniqueUsernameSync);
   }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
