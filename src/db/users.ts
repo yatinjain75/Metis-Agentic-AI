@@ -2,6 +2,31 @@ import crypto from "crypto";
 import { and, desc, eq, ne, or } from "drizzle-orm";
 import { db, isSqlConfigured } from "./index.ts";
 import {
+  localCompleteAccountSetup,
+  localCreateOrResumeOtpSignupUser,
+  localDeleteEmailOtp,
+  localDeleteUserChat,
+  localDeleteUserMemory,
+  localDeleteWorkspaceItem,
+  localFindUserByEmail,
+  localFindUserByIdentifier,
+  localGetEmailOtp,
+  localGetOrCreateUser,
+  localGetUserByUid,
+  localGetUserChats,
+  localGetUserMemories,
+  localIncrementOtpAttempts,
+  localIsUsernameAvailable,
+  localListWorkspaceItems,
+  localMarkOtpLoginSuccess,
+  localSaveEmailOtp,
+  localSyncUserMemories,
+  localUpdateUserProfileByUid,
+  localUpsertUserChat,
+  localUpsertWorkspaceItem,
+  localVerifyUserCredentials,
+} from "./localAuthStore.ts";
+import {
   chatMessages,
   chatSessions,
   emailOtpCodes,
@@ -146,6 +171,10 @@ function toPublicProfile(row: typeof users.$inferSelect): PublicUserProfile {
   };
 }
 
+function useLocalAccountStore(): boolean {
+  return !isSqlConfigured() && !process.env.VERCEL;
+}
+
 function assertSqlReady(): void {
   if (!isSqlConfigured()) {
     throw new Error(
@@ -190,7 +219,6 @@ export async function isUsernameAvailable(
   rawUsername: string,
   excludeUid?: string
 ): Promise<{ available: boolean; normalized: string; reason?: string }> {
-  assertSqlReady();
   const check = validateUsernameFormat(rawUsername);
   if (!check.valid) {
     return {
@@ -199,6 +227,17 @@ export async function isUsernameAvailable(
       reason: check.reason,
     };
   }
+  if (useLocalAccountStore()) {
+    const ok = localIsUsernameAvailable(check.normalized, excludeUid);
+    return ok
+      ? { available: true, normalized: check.normalized }
+      : {
+          available: false,
+          normalized: check.normalized,
+          reason: "That username is already taken.",
+        };
+  }
+  assertSqlReady();
   const condition = excludeUid
     ? and(eq(users.username, check.normalized), ne(users.uid, excludeUid))
     : eq(users.username, check.normalized);
@@ -225,6 +264,9 @@ export async function getOrCreateUser(
   displayName = "",
   authProvider = "google"
 ): Promise<PublicUserProfile> {
+  if (useLocalAccountStore()) {
+    return localGetOrCreateUser(uid, email, displayName, authProvider, RESERVED_USERNAMES);
+  }
   assertSqlReady();
   try {
     const cleanEmail = email.trim().toLowerCase();
@@ -293,6 +335,9 @@ export async function getOrCreateUser(
 export async function findUserByEmail(
   email: string
 ): Promise<PublicUserProfile | null> {
+  if (useLocalAccountStore()) {
+    return localFindUserByEmail(email);
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   const rows = await db
@@ -306,6 +351,9 @@ export async function findUserByEmail(
 export async function findUserByIdentifier(
   identifier: string
 ): Promise<PublicUserProfile | null> {
+  if (useLocalAccountStore()) {
+    return localFindUserByIdentifier(identifier);
+  }
   assertSqlReady();
   const clean = identifier.trim().toLowerCase().replace(/^@+/, "");
   if (!clean) return null;
@@ -321,6 +369,9 @@ export async function verifyUserCredentialsByIdentifier(
   identifier: string,
   password: string
 ): Promise<PublicUserProfile | null> {
+  if (useLocalAccountStore()) {
+    return localVerifyUserCredentials(identifier, password, verifyPassword);
+  }
   assertSqlReady();
   const clean = identifier.trim().toLowerCase().replace(/^@+/, "");
   if (!clean || !password) return null;
@@ -418,6 +469,7 @@ export interface EmailOtpRecord {
 export async function getEmailOtpChallenge(
   email: string
 ): Promise<EmailOtpRecord | null> {
+  if (useLocalAccountStore()) return localGetEmailOtp(email);
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -451,6 +503,10 @@ export async function saveEmailOtpChallenge(params: {
   expiresAtMs: number;
   lastSentAtMs: number;
 }): Promise<void> {
+  if (useLocalAccountStore()) {
+    localSaveEmailOtp(params);
+    return;
+  }
   assertSqlReady();
   const cleanEmail = params.email.trim().toLowerCase();
   try {
@@ -486,6 +542,10 @@ export async function incrementEmailOtpAttempts(
   email: string,
   nextAttempts: number
 ): Promise<void> {
+  if (useLocalAccountStore()) {
+    localIncrementOtpAttempts(email, nextAttempts);
+    return;
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -499,6 +559,10 @@ export async function incrementEmailOtpAttempts(
 }
 
 export async function deleteEmailOtpChallenge(email: string): Promise<void> {
+  if (useLocalAccountStore()) {
+    localDeleteEmailOtp(email);
+    return;
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -513,6 +577,9 @@ export async function createOrResumeOtpSignupUser(params: {
   displayName?: string;
   roleTitle?: string;
 }): Promise<PublicUserProfile> {
+  if (useLocalAccountStore()) {
+    return localCreateOrResumeOtpSignupUser(params, RESERVED_USERNAMES);
+  }
   assertSqlReady();
   const cleanEmail = params.email.trim().toLowerCase();
   const cleanName =
@@ -577,6 +644,9 @@ export async function createOrResumeOtpSignupUser(params: {
 export async function markOtpLoginSuccess(
   email: string
 ): Promise<PublicUserProfile | null> {
+  if (useLocalAccountStore()) {
+    return localMarkOtpLoginSuccess(email, RESERVED_USERNAMES);
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -614,6 +684,18 @@ export async function completeUserAccountSetup(params: {
   password: string;
   displayName?: string;
 }): Promise<PublicUserProfile> {
+  if (useLocalAccountStore()) {
+    const availability = await isUsernameAvailable(params.username, params.uid);
+    if (!availability.available) {
+      throw new Error(availability.reason || "USERNAME_TAKEN");
+    }
+    return localCompleteAccountSetup({
+      uid: params.uid,
+      normalizedUsername: availability.normalized,
+      passwordHash: hashPassword(params.password),
+      displayName: params.displayName,
+    });
+  }
   assertSqlReady();
   const availability = await isUsernameAvailable(params.username, params.uid);
   if (!availability.available) {
@@ -662,6 +744,7 @@ export async function getOrCreateEmailOtpUser(
 }
 
 export async function getUserByUid(uid: string): Promise<PublicUserProfile | null> {
+  if (useLocalAccountStore()) return localGetUserByUid(uid);
   assertSqlReady();
   try {
     const rows = await db
@@ -688,6 +771,32 @@ export async function updateUserProfileByUid(
     preferredModel?: string;
   }
 ): Promise<PublicUserProfile | null> {
+  if (useLocalAccountStore()) {
+    let normalizedUsername: string | undefined;
+    if (typeof patch.username === "string" && patch.username.trim()) {
+      const check = await isUsernameAvailable(patch.username, uid);
+      if (!check.available) {
+        throw new Error(check.reason || "USERNAME_TAKEN");
+      }
+      normalizedUsername = check.normalized;
+    }
+    let passwordHash: string | undefined;
+    if (typeof patch.password === "string" && patch.password.length > 0) {
+      if (patch.password.length < 8 || patch.password.length > 128) {
+        throw new Error("Password must be between 8 and 128 characters long.");
+      }
+      passwordHash = hashPassword(patch.password);
+    }
+    return localUpdateUserProfileByUid(uid, {
+      normalizedUsername,
+      passwordHash,
+      displayName: patch.displayName,
+      roleTitle: patch.roleTitle,
+      bio: patch.bio,
+      preferredTheme: patch.preferredTheme,
+      preferredModel: patch.preferredModel,
+    });
+  }
   assertSqlReady();
   try {
     const updates: Partial<typeof users.$inferInsert> = {
@@ -745,6 +854,7 @@ export async function updateUserProfileByUid(
 }
 
 export async function getUserChatSessions(uid: string): Promise<SqlChatSessionInput[]> {
+  if (useLocalAccountStore()) return localGetUserChats(uid);
   assertSqlReady();
   try {
     const userRows = await db
@@ -812,6 +922,10 @@ export async function upsertUserChatSession(
   uid: string,
   session: SqlChatSessionInput
 ): Promise<void> {
+  if (useLocalAccountStore()) {
+    localUpsertUserChat(uid, session);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db
@@ -910,6 +1024,10 @@ export async function upsertUserChatSession(
 }
 
 export async function deleteUserChatSession(uid: string, sessionId: string): Promise<void> {
+  if (useLocalAccountStore()) {
+    localDeleteUserChat(uid, sessionId);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db
@@ -931,6 +1049,7 @@ export async function deleteUserChatSession(uid: string, sessionId: string): Pro
 }
 
 export async function getUserMemories(uid: string): Promise<SqlMemoryInput[]> {
+  if (useLocalAccountStore()) return localGetUserMemories(uid);
   assertSqlReady();
   try {
     const userRows = await db
@@ -963,6 +1082,10 @@ export async function getUserMemories(uid: string): Promise<SqlMemoryInput[]> {
 }
 
 export async function syncUserMemories(uid: string, items: SqlMemoryInput[]): Promise<void> {
+  if (useLocalAccountStore()) {
+    localSyncUserMemories(uid, items);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db
@@ -1003,6 +1126,10 @@ export async function syncUserMemories(uid: string, items: SqlMemoryInput[]): Pr
 }
 
 export async function deleteUserMemory(uid: string, memoryId: string): Promise<void> {
+  if (useLocalAccountStore()) {
+    localDeleteUserMemory(uid, memoryId);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db
@@ -1024,6 +1151,7 @@ export async function deleteUserMemory(uid: string, memoryId: string): Promise<v
 }
 
 export async function listWorkspaceItems(uid: string, workspace?: string) {
+  if (useLocalAccountStore()) return localListWorkspaceItems(uid, workspace);
   assertSqlReady();
   try {
     const userRows = await db
@@ -1071,6 +1199,10 @@ export async function upsertWorkspaceItem(
     updatedAt?: number;
   }
 ): Promise<void> {
+  if (useLocalAccountStore()) {
+    localUpsertWorkspaceItem(uid, item);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db
@@ -1119,6 +1251,10 @@ export async function upsertWorkspaceItem(
 }
 
 export async function deleteWorkspaceItem(uid: string, itemId: string): Promise<void> {
+  if (useLocalAccountStore()) {
+    localDeleteWorkspaceItem(uid, itemId);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db

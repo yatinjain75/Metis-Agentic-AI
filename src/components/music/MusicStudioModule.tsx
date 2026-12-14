@@ -370,7 +370,10 @@ export default function MusicStudioModule() {
         </nav>
 
         {/* Active Workspace Canvas */}
-        <main className="min-w-0 flex-1 overflow-y-auto p-4 md:p-6">
+        <section
+          aria-label="Music Studio Workspace"
+          className="min-w-0 flex-1 overflow-y-auto p-4 md:p-6"
+        >
           <div className="mx-auto max-w-6xl pb-6">
             {activeTab === "dashboard" && (
               <MusicDashboardView
@@ -541,7 +544,7 @@ export default function MusicStudioModule() {
               />
             )}
           </div>
-        </main>
+        </section>
 
         {/* Collapsible AI Music Assistant */}
         {assistantOpen && (

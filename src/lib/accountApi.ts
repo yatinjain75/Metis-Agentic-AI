@@ -117,6 +117,17 @@ async function parseAccountJson<T>(res: Response, fallback: string): Promise<T> 
   return data as T;
 }
 
+export async function fetchOtpStatusApi(): Promise<{ configured: boolean }> {
+  try {
+    const res = await fetch(apiUrl("/api/auth/otp/status"));
+    if (!res.ok) return { configured: true };
+    const data = (await res.json()) as { configured?: boolean };
+    return { configured: Boolean(data.configured) };
+  } catch {
+    return { configured: true };
+  }
+}
+
 export async function requestSignupOtpApi(email: string): Promise<{
   sent: boolean;
   maskedEmail: string;

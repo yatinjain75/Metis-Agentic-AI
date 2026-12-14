@@ -234,10 +234,10 @@ export async function extractTextFromUploadedFile(
       if (aiClient && buffer.length <= 12 * 1024 * 1024) {
         try {
           const ocrModels = [
-            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash",
           ];
           let ocrText = "";
           let lastOcrErr: unknown = null;

@@ -95,10 +95,10 @@ function getDocAiClient(): GoogleGenAI {
 }
 
 const DOC_MODEL_CHAIN = [
+  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
+  "gemini-3.5-flash",
   "gemini-4-hydrogen",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
 ];
 
 function parseAiJson<T>(raw: string): T {

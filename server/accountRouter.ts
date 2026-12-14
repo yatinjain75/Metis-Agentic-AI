@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import express, { type Router } from "express";
-import { isSqlConfigured } from "../src/db/index.ts";
+import { isAccountStoreConfigured } from "../src/db/index.ts";
 import {
   completeUserAccountSetup,
   createOrResumeOtpSignupUser,
@@ -185,7 +185,7 @@ export function buildAccountRouter(): Router {
 
   // Step 1 (Signup): Request Email OTP for new account signup
   router.post("/auth/signup/request-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment.",
       });
@@ -247,7 +247,7 @@ export function buildAccountRouter(): Router {
 
   // Step 2 (Signup): Verify Email OTP, assign unique username, and issue session token for username/password setup
   router.post("/auth/signup/verify-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment.",
       });
@@ -305,7 +305,7 @@ export function buildAccountRouter(): Router {
 
   // Step 1 (Login): Verify username (or email) + password, then send mandatory Email OTP
   router.post("/auth/login/request-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment.",
       });
@@ -374,7 +374,7 @@ export function buildAccountRouter(): Router {
 
   // Step 2 (Login): Verify Login OTP and issue signed Bearer session token
   router.post("/auth/login/verify-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment.",
       });
@@ -431,7 +431,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Check unique username availability for the signed-in user
   router.get("/auth/username-available", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({ error: "Account database is not configured." });
       return;
     }
@@ -448,7 +448,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Post-signup setup — choose unique username and set password
   router.post("/auth/complete-setup", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({ error: "Account database is not configured." });
       return;
     }
@@ -491,7 +491,7 @@ export function buildAccountRouter(): Router {
   // Protected: Sync Firebase Google Sign-In user to SQL database
   router.post("/auth/sync-google", requireAuth, async (req: AuthRequest, res) => {
     const authUser = req.user!;
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({
         user: {
           id: 0,
@@ -532,7 +532,7 @@ export function buildAccountRouter(): Router {
   // Protected: Current User Profile
   router.get("/auth/me", requireAuth, async (req: AuthRequest, res) => {
     const authUser = req.user!;
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({
         user: {
           id: 0,
@@ -574,7 +574,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Update Profile Info (including unique username and optional password)
   router.patch("/auth/profile", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({ error: "Profile sync requires SQL database configuration." });
       return;
     }
@@ -627,7 +627,7 @@ export function buildAccountRouter(): Router {
   // Protected: Bootstrap all saved user info, chats, memories, and workspace items
   router.get("/account/bootstrap", requireAuth, async (req: AuthRequest, res) => {
     const authUser = req.user!;
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({
         user: null,
         sessions: [],
@@ -663,7 +663,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Upsert a single chat session + messages
   router.put("/account/chats/:sessionId", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -690,7 +690,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Batch import guest sessions into SQL when logging in
   router.post("/account/chats/batch", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -716,7 +716,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Delete a chat session
   router.delete("/account/chats/:sessionId", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -738,7 +738,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Sync memories
   router.put("/account/memories", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -760,7 +760,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Delete a memory
   router.delete("/account/memories/:memoryId", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -778,7 +778,7 @@ export function buildAccountRouter(): Router {
 
   // Protected: Workspace items (resumes, documents, music, medical notes)
   router.get("/account/workspace/:workspace", requireAuth, async (req: AuthRequest, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ items: [], sqlSynced: false });
       return;
     }
@@ -798,7 +798,7 @@ export function buildAccountRouter(): Router {
     "/account/workspace/:workspace/:itemId",
     requireAuth,
     async (req: AuthRequest, res) => {
-      if (!isSqlConfigured()) {
+      if (!isAccountStoreConfigured()) {
         res.json({ ok: true, sqlSynced: false });
         return;
       }
@@ -839,7 +839,7 @@ export function buildAccountRouter(): Router {
     "/account/workspace/:workspace/:itemId",
     requireAuth,
     async (req: AuthRequest, res) => {
-      if (!isSqlConfigured()) {
+      if (!isAccountStoreConfigured()) {
         res.json({ ok: true, sqlSynced: false });
         return;
       }

@@ -11,23 +11,99 @@ const Midi: typeof midiNs.Midi =
   (midiNs as unknown as { default?: { Midi?: typeof midiNs.Midi } }).default!.Midi!;
 const execFileAsync = promisify(execFile);
 
-const FFMPEG_BIN = "/usr/bin/ffmpeg";
-const FFPROBE_BIN = "/usr/bin/ffprobe";
+function resolveBinary(envVar: string, unixDefaults: string[], cmdName: string): string | null {
+  const fromEnv = (process.env[envVar] || "").trim();
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+
+  for (const candidate of unixDefaults) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+
+  const pathEnv = process.env.PATH || "";
+  const isWin = process.platform === "win32";
+  const names = isWin ? [`${cmdName}.exe`, cmdName] : [cmdName];
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const full = path.join(dir, name);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return full;
+        }
+      } catch {
+        // Ignore inaccessible PATH entries
+      }
+    }
+  }
+
+  // Fallback on Windows: check WinGet Links/Packages and common install folders
+  if (isWin) {
+    const localAppData = process.env.LOCALAPPDATA || "";
+    const candidates: string[] = [
+      localAppData ? path.join(localAppData, "Microsoft", "WinGet", "Links") : "",
+      "C:\\ffmpeg\\bin",
+      "C:\\ProgramData\\chocolatey\\bin",
+    ].filter(Boolean);
+
+    const wingetPkgDir = localAppData
+      ? path.join(localAppData, "Microsoft", "WinGet", "Packages")
+      : "";
+    if (wingetPkgDir && fs.existsSync(wingetPkgDir)) {
+      try {
+        for (const pkg of fs.readdirSync(wingetPkgDir)) {
+          if (!pkg.toLowerCase().includes("ffmpeg")) continue;
+          const pkgPath = path.join(wingetPkgDir, pkg);
+          candidates.push(path.join(pkgPath, "bin"));
+          for (const sub of fs.readdirSync(pkgPath)) {
+            candidates.push(path.join(pkgPath, sub, "bin"));
+          }
+        }
+      } catch {
+        // Ignore WinGet scan errors
+      }
+    }
+
+    for (const dir of candidates) {
+      for (const name of names) {
+        const full = path.join(dir, name);
+        try {
+          if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+            return full;
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const FFMPEG_BIN = resolveBinary(
+  "FFMPEG_PATH",
+  ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"],
+  "ffmpeg"
+);
+const FFPROBE_BIN = resolveBinary(
+  "FFPROBE_PATH",
+  ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe", "/opt/homebrew/bin/ffprobe"],
+  "ffprobe"
+);
 
 export function isFfmpegAvailable(): boolean {
-  try {
-    return fs.existsSync(FFMPEG_BIN);
-  } catch {
-    return false;
-  }
+  return Boolean(FFMPEG_BIN);
 }
 
 function isFfprobeAvailable(): boolean {
-  try {
-    return fs.existsSync(FFPROBE_BIN);
-  } catch {
-    return false;
+  return Boolean(FFPROBE_BIN);
+}
+
+function detectAudioFormatFromPath(filePath: string, fallback: SupportedAudioFormat = "wav"): SupportedAudioFormat {
+  const ext = path.extname(filePath).replace(".", "").toLowerCase();
+  if (ext === "mp3" || ext === "wav" || ext === "flac" || ext === "ogg" || ext === "m4a") {
+    return ext;
   }
+  return fallback;
 }
 
 export type SupportedAudioFormat = "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mid" | "mp4";
@@ -612,6 +688,9 @@ function estimateWavDurationSec(filePath: string): number {
 // ---------------------------------------------------------------------------
 
 export async function runFfmpeg(args: string[]): Promise<void> {
+  if (!FFMPEG_BIN) {
+    throw new Error("FFmpeg is not installed on this server.");
+  }
   await execFileAsync(FFMPEG_BIN, ["-y", "-hide_banner", "-loglevel", "error", ...args], {
     timeout: 75000,
     maxBuffer: 10 * 1024 * 1024,
@@ -619,7 +698,7 @@ export async function runFfmpeg(args: string[]): Promise<void> {
 }
 
 export async function probeAudioDuration(filePath: string): Promise<number> {
-  if (isFfprobeAvailable()) {
+  if (FFPROBE_BIN) {
     try {
       const { stdout } = await execFileAsync(
         FFPROBE_BIN,
@@ -794,7 +873,13 @@ export async function processMasteringChain(
     const raw = fs.readFileSync(inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (!decoded) {
-      return { buffer: raw, durationSec: estimateWavDurationSec(inputPath), chainSummary, actualFormat: "wav" };
+      const detectedFmt = detectAudioFormatFromPath(inputPath);
+      return {
+        buffer: raw,
+        durationSec: estimateWavDurationSec(inputPath),
+        chainSummary,
+        actualFormat: detectedFmt === "mp3" ? "mp3" : "wav",
+      };
     }
     const { left, right, sampleRate } = decoded;
     const bassGain = Math.pow(10, bassDb / 20);
@@ -959,7 +1044,7 @@ export async function processAudioEdit(
     const raw = fs.readFileSync(inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (!decoded) {
-      return { buffer: raw, durationSec: origDur, summary, actualFormat: "wav" };
+      return { buffer: raw, durationSec: origDur, summary, actualFormat: detectAudioFormatFromPath(inputPath) };
     }
     const sr = decoded.sampleRate;
     const i0 = Math.max(0, Math.min(decoded.left.length - 1, Math.floor(startSec * sr)));
@@ -1073,7 +1158,11 @@ export async function mixMultitrackAudio(
 
     if (decodedList.length === 0) {
       const raw = fs.readFileSync(tracks[0].filePath);
-      return { buffer: raw, durationSec: estimateWavDurationSec(tracks[0].filePath), actualFormat: "wav" };
+      return {
+        buffer: raw,
+        durationSec: estimateWavDurationSec(tracks[0].filePath),
+        actualFormat: detectAudioFormatFromPath(tracks[0].filePath),
+      };
     }
 
     let totalLen = 0;
@@ -1316,7 +1405,13 @@ export async function processRemixTransform(params: {
     const raw = fs.readFileSync(params.inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (!decoded) {
-      return { buffer: raw, durationSec: estimateWavDurationSec(params.inputPath), summary: label, actualFormat: "wav" };
+      const detectedFmt = detectAudioFormatFromPath(params.inputPath);
+      return {
+        buffer: raw,
+        durationSec: estimateWavDurationSec(params.inputPath),
+        summary: label,
+        actualFormat: detectedFmt === "mp3" ? "mp3" : "wav",
+      };
     }
     const sr = 22050;
     const res = resampleStereo(decoded.left, decoded.right, decoded.sampleRate, sr);

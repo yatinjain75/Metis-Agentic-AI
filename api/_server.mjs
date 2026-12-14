@@ -6,9 +6,9 @@ var __export = (target, all) => {
 
 // server/vercelApp.ts
 import "dotenv/config";
-import crypto8 from "crypto";
+import crypto9 from "crypto";
 import express5 from "express";
-import fs6 from "fs";
+import fs7 from "fs";
 import multer4 from "multer";
 import os6 from "os";
 import {
@@ -18,7 +18,7 @@ import {
 } from "@google/genai";
 
 // server/accountRouter.ts
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 import express from "express";
 
 // src/db/index.ts
@@ -167,6 +167,9 @@ function isSqlConfigured() {
     process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_PASSWORD && process.env.SQL_DB_NAME
   );
 }
+function isAccountStoreConfigured() {
+  return isSqlConfigured() || !process.env.VERCEL;
+}
 var createPool = () => {
   if (!global._postgresPool) {
     const connStr = getConnectionString();
@@ -206,8 +209,368 @@ var db = new Proxy(
 );
 
 // src/db/users.ts
-import crypto from "crypto";
+import crypto2 from "crypto";
 import { and, desc, eq, ne, or } from "drizzle-orm";
+
+// src/db/localAuthStore.ts
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+var AUTH_STORAGE_DIR = path.resolve(process.cwd(), "storage", "auth");
+var AUTH_STORAGE_FILE = path.join(AUTH_STORAGE_DIR, "accounts.json");
+function readStore() {
+  if (!fs.existsSync(AUTH_STORAGE_DIR)) {
+    fs.mkdirSync(AUTH_STORAGE_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(AUTH_STORAGE_FILE)) {
+    return {
+      nextUserId: 1,
+      users: [],
+      otps: {},
+      chats: {},
+      memories: {},
+      workspaces: {}
+    };
+  }
+  try {
+    const raw = fs.readFileSync(AUTH_STORAGE_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    return {
+      nextUserId: Number(parsed.nextUserId) || 1,
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      otps: parsed.otps && typeof parsed.otps === "object" ? parsed.otps : {},
+      chats: parsed.chats && typeof parsed.chats === "object" ? parsed.chats : {},
+      memories: parsed.memories && typeof parsed.memories === "object" ? parsed.memories : {},
+      workspaces: parsed.workspaces && typeof parsed.workspaces === "object" ? parsed.workspaces : {}
+    };
+  } catch {
+    return {
+      nextUserId: 1,
+      users: [],
+      otps: {},
+      chats: {},
+      memories: {},
+      workspaces: {}
+    };
+  }
+}
+function writeStore(data) {
+  if (!fs.existsSync(AUTH_STORAGE_DIR)) {
+    fs.mkdirSync(AUTH_STORAGE_DIR, { recursive: true });
+  }
+  const tmpFile = `${AUTH_STORAGE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), "utf8");
+  fs.renameSync(tmpFile, AUTH_STORAGE_FILE);
+}
+function toPublic(u) {
+  return {
+    id: u.id,
+    uid: u.uid,
+    email: u.email,
+    username: u.username,
+    displayName: u.displayName,
+    authProvider: u.authProvider,
+    emailVerified: u.emailVerified,
+    onboardingComplete: u.onboardingComplete,
+    hasPassword: Boolean(u.passwordHash),
+    roleTitle: u.roleTitle,
+    bio: u.bio,
+    preferredTheme: u.preferredTheme,
+    preferredModel: u.preferredModel,
+    createdAt: u.createdAt
+  };
+}
+function makeUniqueUsername(data, seed, reservedSet) {
+  const baseSlug = String(seed || "user").trim().toLowerCase().replace(/@.*$/, "").replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 18);
+  const safeBase = baseSlug.length >= 3 && !reservedSet.has(baseSlug) ? baseSlug : `user_${baseSlug || "metis"}`.slice(0, 18);
+  const taken = new Set(data.users.map((u) => u.username.toLowerCase()));
+  for (let i = 0; i < 12; i++) {
+    const suffix = i === 0 ? String(crypto.randomInt(100, 9999)) : crypto.randomBytes(3).toString("hex");
+    const candidate = `${safeBase}_${suffix}`.slice(0, 30);
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `metis_${crypto.randomBytes(5).toString("hex")}`;
+}
+function localIsUsernameAvailable(normalized, excludeUid) {
+  const data = readStore();
+  return !data.users.some(
+    (u) => u.username.toLowerCase() === normalized && (!excludeUid || u.uid !== excludeUid)
+  );
+}
+function localGetOrCreateUser(uid, email, displayName, authProvider, reservedSet) {
+  const data = readStore();
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanName = displayName.trim().slice(0, 120);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = data.users.find((u) => u.uid === uid);
+  if (existing) {
+    existing.email = cleanEmail;
+    if (!existing.username) {
+      existing.username = makeUniqueUsername(
+        data,
+        cleanName || cleanEmail,
+        reservedSet
+      );
+    }
+    existing.emailVerified = true;
+    existing.updatedAt = nowIso;
+    writeStore(data);
+    return toPublic(existing);
+  }
+  const created = {
+    id: data.nextUserId++,
+    uid,
+    email: cleanEmail,
+    username: makeUniqueUsername(data, cleanName || cleanEmail, reservedSet),
+    displayName: cleanName || cleanEmail.split("@")[0] || "Metis User",
+    passwordHash: null,
+    authProvider,
+    emailVerified: true,
+    onboardingComplete: authProvider === "google",
+    roleTitle: "",
+    bio: "",
+    preferredTheme: "dark",
+    preferredModel: "gemini-3.1-flash-lite",
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  data.users.push(created);
+  writeStore(data);
+  return toPublic(created);
+}
+function localFindUserByEmail(email) {
+  const cleanEmail = email.trim().toLowerCase();
+  const found = readStore().users.find((u) => u.email === cleanEmail);
+  return found ? toPublic(found) : null;
+}
+function localFindUserByIdentifier(identifier) {
+  const clean = identifier.trim().toLowerCase().replace(/^@+/, "");
+  if (!clean) return null;
+  const found = readStore().users.find(
+    (u) => u.username.toLowerCase() === clean || u.email === clean
+  );
+  return found ? toPublic(found) : null;
+}
+function localVerifyUserCredentials(identifier, password, verifyFn) {
+  const clean = identifier.trim().toLowerCase().replace(/^@+/, "");
+  if (!clean || !password) return null;
+  const found = readStore().users.find(
+    (u) => u.username.toLowerCase() === clean || u.email === clean
+  );
+  if (!found || !verifyFn(password, found.passwordHash)) return null;
+  return toPublic(found);
+}
+function localGetEmailOtp(email) {
+  const clean = email.trim().toLowerCase();
+  return readStore().otps[clean] || null;
+}
+function localSaveEmailOtp(params) {
+  const data = readStore();
+  const clean = params.email.trim().toLowerCase();
+  data.otps[clean] = {
+    email: clean,
+    purpose: params.purpose,
+    codeHash: params.codeHash,
+    attempts: 0,
+    expiresAtMs: params.expiresAtMs,
+    lastSentAtMs: params.lastSentAtMs
+  };
+  writeStore(data);
+}
+function localIncrementOtpAttempts(email, nextAttempts) {
+  const data = readStore();
+  const clean = email.trim().toLowerCase();
+  if (data.otps[clean]) {
+    data.otps[clean].attempts = nextAttempts;
+    writeStore(data);
+  }
+}
+function localDeleteEmailOtp(email) {
+  const data = readStore();
+  const clean = email.trim().toLowerCase();
+  if (data.otps[clean]) {
+    delete data.otps[clean];
+    writeStore(data);
+  }
+}
+function localCreateOrResumeOtpSignupUser(params, reservedSet) {
+  const data = readStore();
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanName = (params.displayName || "").trim().slice(0, 120) || cleanEmail.split("@")[0] || "Metis User";
+  const cleanRole = (params.roleTitle || "").trim().slice(0, 120);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = data.users.find((u) => u.email === cleanEmail);
+  if (existing) {
+    if (!existing.username) {
+      existing.username = makeUniqueUsername(
+        data,
+        cleanName || cleanEmail,
+        reservedSet
+      );
+    }
+    if (!existing.displayName) existing.displayName = cleanName;
+    if (!existing.roleTitle) existing.roleTitle = cleanRole;
+    existing.emailVerified = true;
+    existing.updatedAt = nowIso;
+    writeStore(data);
+    return toPublic(existing);
+  }
+  const created = {
+    id: data.nextUserId++,
+    uid: `email_${crypto.randomUUID()}`,
+    email: cleanEmail,
+    username: makeUniqueUsername(data, cleanName || cleanEmail, reservedSet),
+    displayName: cleanName,
+    passwordHash: null,
+    authProvider: "email",
+    emailVerified: true,
+    onboardingComplete: false,
+    roleTitle: cleanRole,
+    bio: "",
+    preferredTheme: "dark",
+    preferredModel: "gemini-3.1-flash-lite",
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  data.users.push(created);
+  writeStore(data);
+  return toPublic(created);
+}
+function localMarkOtpLoginSuccess(email, reservedSet) {
+  const data = readStore();
+  const cleanEmail = email.trim().toLowerCase();
+  const existing = data.users.find((u) => u.email === cleanEmail);
+  if (!existing) return null;
+  if (!existing.username) {
+    existing.username = makeUniqueUsername(
+      data,
+      existing.displayName || existing.email,
+      reservedSet
+    );
+  }
+  existing.emailVerified = true;
+  existing.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  writeStore(data);
+  return toPublic(existing);
+}
+function localCompleteAccountSetup(params) {
+  const data = readStore();
+  const user = data.users.find((u) => u.uid === params.uid);
+  if (!user) throw new Error("USER_NOT_FOUND");
+  user.username = params.normalizedUsername;
+  user.passwordHash = params.passwordHash;
+  user.emailVerified = true;
+  user.onboardingComplete = true;
+  if (typeof params.displayName === "string" && params.displayName.trim()) {
+    user.displayName = params.displayName.trim().slice(0, 120);
+  }
+  user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  writeStore(data);
+  return toPublic(user);
+}
+function localGetUserByUid(uid) {
+  const found = readStore().users.find((u) => u.uid === uid);
+  return found ? toPublic(found) : null;
+}
+function localUpdateUserProfileByUid(uid, patch) {
+  const data = readStore();
+  const user = data.users.find((u) => u.uid === uid);
+  if (!user) return null;
+  if (patch.normalizedUsername) user.username = patch.normalizedUsername;
+  if (patch.passwordHash) {
+    user.passwordHash = patch.passwordHash;
+    user.onboardingComplete = true;
+  }
+  if (typeof patch.displayName === "string") {
+    user.displayName = patch.displayName.trim().slice(0, 120);
+  }
+  if (typeof patch.roleTitle === "string") {
+    user.roleTitle = patch.roleTitle.trim().slice(0, 120);
+  }
+  if (typeof patch.bio === "string") {
+    user.bio = patch.bio.trim().slice(0, 600);
+  }
+  if (patch.preferredTheme === "dark" || patch.preferredTheme === "light") {
+    user.preferredTheme = patch.preferredTheme;
+  }
+  if (typeof patch.preferredModel === "string" && patch.preferredModel.trim()) {
+    user.preferredModel = patch.preferredModel.trim().slice(0, 64);
+  }
+  user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  writeStore(data);
+  return toPublic(user);
+}
+function localGetUserChats(uid) {
+  const list = readStore().chats[uid] || [];
+  return [...list].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40);
+}
+function localUpsertUserChat(uid, session) {
+  const data = readStore();
+  const list = data.chats[uid] || [];
+  const next = list.filter((s) => s.id !== session.id);
+  next.unshift({
+    ...session,
+    messages: (session.messages || []).slice(-120)
+  });
+  data.chats[uid] = next.slice(0, 40);
+  writeStore(data);
+}
+function localDeleteUserChat(uid, sessionId) {
+  const data = readStore();
+  data.chats[uid] = (data.chats[uid] || []).filter((s) => s.id !== sessionId);
+  writeStore(data);
+}
+function localGetUserMemories(uid) {
+  const list = readStore().memories[uid] || [];
+  return [...list].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 80);
+}
+function localSyncUserMemories(uid, items) {
+  const data = readStore();
+  const map = /* @__PURE__ */ new Map();
+  for (const existing of data.memories[uid] || []) {
+    map.set(existing.id, existing);
+  }
+  for (const item of items.slice(0, 80)) {
+    if (!item.id || !item.content?.trim()) continue;
+    map.set(item.id, item);
+  }
+  data.memories[uid] = Array.from(map.values()).slice(0, 80);
+  writeStore(data);
+}
+function localDeleteUserMemory(uid, memoryId) {
+  const data = readStore();
+  data.memories[uid] = (data.memories[uid] || []).filter(
+    (m) => m.id !== memoryId
+  );
+  writeStore(data);
+}
+function localListWorkspaceItems(uid, workspace) {
+  const list = readStore().workspaces[uid] || [];
+  return list.filter((i) => !workspace || i.workspace === workspace).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 60);
+}
+function localUpsertWorkspaceItem(uid, item) {
+  const data = readStore();
+  const list = data.workspaces[uid] || [];
+  const next = list.filter((i) => i.id !== item.id);
+  next.unshift({
+    id: item.id,
+    workspace: item.workspace,
+    title: item.title || "Untitled",
+    payload: item.payload,
+    updatedAt: Number(item.updatedAt) || Date.now()
+  });
+  data.workspaces[uid] = next.slice(0, 60);
+  writeStore(data);
+}
+function localDeleteWorkspaceItem(uid, itemId) {
+  const data = readStore();
+  data.workspaces[uid] = (data.workspaces[uid] || []).filter(
+    (i) => i.id !== itemId
+  );
+  writeStore(data);
+}
+
+// src/db/users.ts
 var USERNAME_RE = /^[a-z0-9_]{3,30}$/;
 var RESERVED_USERNAMES = /* @__PURE__ */ new Set([
   "admin",
@@ -251,18 +614,18 @@ function validateUsernameFormat(raw) {
   return { valid: true, normalized };
 }
 function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  const salt = crypto2.randomBytes(16).toString("hex");
+  const derived = crypto2.scryptSync(password, salt, 64).toString("hex");
   return `${salt}:${derived}`;
 }
 function verifyPassword(password, storedHash) {
   if (!storedHash || !storedHash.includes(":")) return false;
   const [salt, expectedHex] = storedHash.split(":");
   if (!salt || !expectedHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
+  const derived = crypto2.scryptSync(password, salt, 64);
   const expected = Buffer.from(expectedHex, "hex");
   if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  return crypto2.timingSafeEqual(derived, expected);
 }
 function toPublicProfile(row) {
   return {
@@ -282,6 +645,9 @@ function toPublicProfile(row) {
     createdAt: row.createdAt ? row.createdAt.toISOString() : (/* @__PURE__ */ new Date()).toISOString()
   };
 }
+function useLocalAccountStore() {
+  return !isSqlConfigured() && !process.env.VERCEL;
+}
 function assertSqlReady() {
   if (!isSqlConfigured()) {
     throw new Error(
@@ -294,15 +660,14 @@ async function generateUniqueUsername(seed) {
   const baseSlug = String(seed || "user").trim().toLowerCase().replace(/@.*$/, "").replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 18);
   const safeBase = baseSlug.length >= 3 && !RESERVED_USERNAMES.has(baseSlug) ? baseSlug : `user_${baseSlug || "metis"}`.slice(0, 18);
   for (let attempt = 0; attempt < 12; attempt++) {
-    const suffix = attempt === 0 ? String(crypto.randomInt(100, 9999)) : crypto.randomBytes(3).toString("hex");
+    const suffix = attempt === 0 ? String(crypto2.randomInt(100, 9999)) : crypto2.randomBytes(3).toString("hex");
     const candidate = `${safeBase}_${suffix}`.slice(0, 30);
     const taken = await db.select({ id: users.id }).from(users).where(eq(users.username, candidate)).limit(1);
     if (taken.length === 0) return candidate;
   }
-  return `metis_${crypto.randomBytes(5).toString("hex")}`;
+  return `metis_${crypto2.randomBytes(5).toString("hex")}`;
 }
 async function isUsernameAvailable(rawUsername, excludeUid) {
-  assertSqlReady();
   const check = validateUsernameFormat(rawUsername);
   if (!check.valid) {
     return {
@@ -311,6 +676,15 @@ async function isUsernameAvailable(rawUsername, excludeUid) {
       reason: check.reason
     };
   }
+  if (useLocalAccountStore()) {
+    const ok = localIsUsernameAvailable(check.normalized, excludeUid);
+    return ok ? { available: true, normalized: check.normalized } : {
+      available: false,
+      normalized: check.normalized,
+      reason: "That username is already taken."
+    };
+  }
+  assertSqlReady();
   const condition = excludeUid ? and(eq(users.username, check.normalized), ne(users.uid, excludeUid)) : eq(users.username, check.normalized);
   const rows = await db.select({ id: users.id }).from(users).where(condition).limit(1);
   if (rows.length > 0) {
@@ -323,6 +697,9 @@ async function isUsernameAvailable(rawUsername, excludeUid) {
   return { available: true, normalized: check.normalized };
 }
 async function getOrCreateUser(uid, email, displayName = "", authProvider = "google") {
+  if (useLocalAccountStore()) {
+    return localGetOrCreateUser(uid, email, displayName, authProvider, RESERVED_USERNAMES);
+  }
   assertSqlReady();
   try {
     const cleanEmail = email.trim().toLowerCase();
@@ -371,12 +748,18 @@ async function getOrCreateUser(uid, email, displayName = "", authProvider = "goo
   }
 }
 async function findUserByEmail(email) {
+  if (useLocalAccountStore()) {
+    return localFindUserByEmail(email);
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   const rows = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
   return rows[0] ? toPublicProfile(rows[0]) : null;
 }
 async function findUserByIdentifier(identifier) {
+  if (useLocalAccountStore()) {
+    return localFindUserByIdentifier(identifier);
+  }
   assertSqlReady();
   const clean = identifier.trim().toLowerCase().replace(/^@+/, "");
   if (!clean) return null;
@@ -384,6 +767,9 @@ async function findUserByIdentifier(identifier) {
   return rows[0] ? toPublicProfile(rows[0]) : null;
 }
 async function verifyUserCredentialsByIdentifier(identifier, password) {
+  if (useLocalAccountStore()) {
+    return localVerifyUserCredentials(identifier, password, verifyPassword);
+  }
   assertSqlReady();
   const clean = identifier.trim().toLowerCase().replace(/^@+/, "");
   if (!clean || !password) return null;
@@ -403,6 +789,7 @@ async function verifyUserCredentialsByIdentifier(identifier, password) {
   }
 }
 async function getEmailOtpChallenge(email) {
+  if (useLocalAccountStore()) return localGetEmailOtp(email);
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -425,6 +812,10 @@ async function getEmailOtpChallenge(email) {
   }
 }
 async function saveEmailOtpChallenge(params) {
+  if (useLocalAccountStore()) {
+    localSaveEmailOtp(params);
+    return;
+  }
   assertSqlReady();
   const cleanEmail = params.email.trim().toLowerCase();
   try {
@@ -453,6 +844,10 @@ async function saveEmailOtpChallenge(params) {
   }
 }
 async function incrementEmailOtpAttempts(email, nextAttempts) {
+  if (useLocalAccountStore()) {
+    localIncrementOtpAttempts(email, nextAttempts);
+    return;
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -462,6 +857,10 @@ async function incrementEmailOtpAttempts(email, nextAttempts) {
   }
 }
 async function deleteEmailOtpChallenge(email) {
+  if (useLocalAccountStore()) {
+    localDeleteEmailOtp(email);
+    return;
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -471,6 +870,9 @@ async function deleteEmailOtpChallenge(email) {
   }
 }
 async function createOrResumeOtpSignupUser(params) {
+  if (useLocalAccountStore()) {
+    return localCreateOrResumeOtpSignupUser(params, RESERVED_USERNAMES);
+  }
   assertSqlReady();
   const cleanEmail = params.email.trim().toLowerCase();
   const cleanName = (params.displayName || "").trim().slice(0, 120) || cleanEmail.split("@")[0] || "Metis User";
@@ -490,7 +892,7 @@ async function createOrResumeOtpSignupUser(params) {
       }).where(eq(users.id, row.id)).returning();
       return toPublicProfile(updated[0] || row);
     }
-    const uid = `email_${crypto.randomUUID()}`;
+    const uid = `email_${crypto2.randomUUID()}`;
     const assignedUsername = await generateUniqueUsername(cleanName || cleanEmail);
     const inserted = await db.insert(users).values({
       uid,
@@ -513,6 +915,9 @@ async function createOrResumeOtpSignupUser(params) {
   }
 }
 async function markOtpLoginSuccess(email) {
+  if (useLocalAccountStore()) {
+    return localMarkOtpLoginSuccess(email, RESERVED_USERNAMES);
+  }
   assertSqlReady();
   const cleanEmail = email.trim().toLowerCase();
   try {
@@ -535,6 +940,18 @@ async function markOtpLoginSuccess(email) {
   }
 }
 async function completeUserAccountSetup(params) {
+  if (useLocalAccountStore()) {
+    const availability2 = await isUsernameAvailable(params.username, params.uid);
+    if (!availability2.available) {
+      throw new Error(availability2.reason || "USERNAME_TAKEN");
+    }
+    return localCompleteAccountSetup({
+      uid: params.uid,
+      normalizedUsername: availability2.normalized,
+      passwordHash: hashPassword(params.password),
+      displayName: params.displayName
+    });
+  }
   assertSqlReady();
   const availability = await isUsernameAvailable(params.username, params.uid);
   if (!availability.available) {
@@ -568,6 +985,7 @@ async function completeUserAccountSetup(params) {
   }
 }
 async function getUserByUid(uid) {
+  if (useLocalAccountStore()) return localGetUserByUid(uid);
   assertSqlReady();
   try {
     const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
@@ -578,6 +996,32 @@ async function getUserByUid(uid) {
   }
 }
 async function updateUserProfileByUid(uid, patch) {
+  if (useLocalAccountStore()) {
+    let normalizedUsername;
+    if (typeof patch.username === "string" && patch.username.trim()) {
+      const check = await isUsernameAvailable(patch.username, uid);
+      if (!check.available) {
+        throw new Error(check.reason || "USERNAME_TAKEN");
+      }
+      normalizedUsername = check.normalized;
+    }
+    let passwordHash;
+    if (typeof patch.password === "string" && patch.password.length > 0) {
+      if (patch.password.length < 8 || patch.password.length > 128) {
+        throw new Error("Password must be between 8 and 128 characters long.");
+      }
+      passwordHash = hashPassword(patch.password);
+    }
+    return localUpdateUserProfileByUid(uid, {
+      normalizedUsername,
+      passwordHash,
+      displayName: patch.displayName,
+      roleTitle: patch.roleTitle,
+      bio: patch.bio,
+      preferredTheme: patch.preferredTheme,
+      preferredModel: patch.preferredModel
+    });
+  }
   assertSqlReady();
   try {
     const updates = {
@@ -623,6 +1067,7 @@ async function updateUserProfileByUid(uid, patch) {
   }
 }
 async function getUserChatSessions(uid) {
+  if (useLocalAccountStore()) return localGetUserChats(uid);
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -667,6 +1112,10 @@ async function getUserChatSessions(uid) {
   }
 }
 async function upsertUserChatSession(uid, session) {
+  if (useLocalAccountStore()) {
+    localUpsertUserChat(uid, session);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -739,6 +1188,10 @@ async function upsertUserChatSession(uid, session) {
   }
 }
 async function deleteUserChatSession(uid, sessionId) {
+  if (useLocalAccountStore()) {
+    localDeleteUserChat(uid, sessionId);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -752,6 +1205,7 @@ async function deleteUserChatSession(uid, sessionId) {
   }
 }
 async function getUserMemories(uid) {
+  if (useLocalAccountStore()) return localGetUserMemories(uid);
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -772,6 +1226,10 @@ async function getUserMemories(uid) {
   }
 }
 async function syncUserMemories(uid, items) {
+  if (useLocalAccountStore()) {
+    localSyncUserMemories(uid, items);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -803,6 +1261,10 @@ async function syncUserMemories(uid, items) {
   }
 }
 async function deleteUserMemory(uid, memoryId) {
+  if (useLocalAccountStore()) {
+    localDeleteUserMemory(uid, memoryId);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -816,6 +1278,7 @@ async function deleteUserMemory(uid, memoryId) {
   }
 }
 async function listWorkspaceItems(uid, workspace) {
+  if (useLocalAccountStore()) return localListWorkspaceItems(uid, workspace);
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -839,6 +1302,10 @@ async function listWorkspaceItems(uid, workspace) {
   }
 }
 async function upsertWorkspaceItem(uid, item) {
+  if (useLocalAccountStore()) {
+    localUpsertWorkspaceItem(uid, item);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -872,6 +1339,10 @@ async function upsertWorkspaceItem(uid, item) {
   }
 }
 async function deleteWorkspaceItem(uid, itemId) {
+  if (useLocalAccountStore()) {
+    localDeleteWorkspaceItem(uid, itemId);
+    return;
+  }
   assertSqlReady();
   try {
     const userRows = await db.select({ id: users.id }).from(users).where(eq(users.uid, uid)).limit(1);
@@ -886,10 +1357,10 @@ async function deleteWorkspaceItem(uid, itemId) {
 }
 
 // src/middleware/auth.ts
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 
 // src/lib/firebase-admin.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 
 // firebase-applet-config.json
 var firebase_applet_config_default = {
@@ -973,7 +1444,7 @@ async function verifyFirebaseIdTokenWithCrypto(token, projectId) {
   if (!certPem) {
     throw createAuthError("auth/argument-error", "Unknown Firebase ID token key ID.");
   }
-  const verifier = crypto2.createVerify("RSA-SHA256");
+  const verifier = crypto3.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const isValidSig = verifier.verify(
@@ -1050,7 +1521,7 @@ var adminAuth = {
 };
 
 // src/middleware/auth.ts
-var FALLBACK_SESSION_SECRET = crypto3.randomBytes(32).toString("hex");
+var FALLBACK_SESSION_SECRET = crypto4.randomBytes(32).toString("hex");
 function getSessionSecret() {
   return (process.env.AUTH_SESSION_SECRET || "").trim() || FALLBACK_SESSION_SECRET;
 }
@@ -1064,7 +1535,7 @@ function signEmailSessionToken(user) {
     exp: Date.now() + SESSION_TTL_MS
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto3.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
+  const sig = crypto4.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
   return `metis_v1.${encodedPayload}.${sig}`;
 }
 function verifyEmailSessionToken(token) {
@@ -1072,10 +1543,10 @@ function verifyEmailSessionToken(token) {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [, encodedPayload, providedSig] = parts;
-  const expectedSig = crypto3.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
+  const expectedSig = crypto4.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
   const providedBuf = Buffer.from(providedSig, "utf8");
   const expectedBuf = Buffer.from(expectedSig, "utf8");
-  if (providedBuf.length !== expectedBuf.length || !crypto3.timingSafeEqual(providedBuf, expectedBuf)) {
+  if (providedBuf.length !== expectedBuf.length || !crypto4.timingSafeEqual(providedBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -1285,7 +1756,7 @@ async function issueOtpForEmail(cleanEmail, purpose) {
     cooldownErr.retryAfterSeconds = retryAfterSeconds;
     throw cooldownErr;
   }
-  const code = crypto4.randomInt(1e5, 1e6).toString();
+  const code = crypto5.randomInt(1e5, 1e6).toString();
   const codeHash = hashPassword(code);
   const expiresAtMs = now + OTP_TTL_MS;
   await sendLoginOtpEmail({
@@ -1369,7 +1840,7 @@ function buildAccountRouter() {
     res.json({ configured: status.configured });
   });
   router.post("/auth/signup/request-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment."
       });
@@ -1417,7 +1888,7 @@ function buildAccountRouter() {
     }
   });
   router.post("/auth/signup/verify-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment."
       });
@@ -1461,7 +1932,7 @@ function buildAccountRouter() {
     }
   });
   router.post("/auth/login/request-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment."
       });
@@ -1513,7 +1984,7 @@ function buildAccountRouter() {
     }
   });
   router.post("/auth/login/verify-otp", async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({
         error: "Account database is not configured on this deployment."
       });
@@ -1558,7 +2029,7 @@ function buildAccountRouter() {
     }
   });
   router.get("/auth/username-available", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({ error: "Account database is not configured." });
       return;
     }
@@ -1573,7 +2044,7 @@ function buildAccountRouter() {
     }
   });
   router.post("/auth/complete-setup", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({ error: "Account database is not configured." });
       return;
     }
@@ -1603,7 +2074,7 @@ function buildAccountRouter() {
   });
   router.post("/auth/sync-google", requireAuth, async (req, res) => {
     const authUser = req.user;
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({
         user: {
           id: 0,
@@ -1641,7 +2112,7 @@ function buildAccountRouter() {
   });
   router.get("/auth/me", requireAuth, async (req, res) => {
     const authUser = req.user;
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({
         user: {
           id: 0,
@@ -1680,7 +2151,7 @@ function buildAccountRouter() {
     }
   });
   router.patch("/auth/profile", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.status(503).json({ error: "Profile sync requires SQL database configuration." });
       return;
     }
@@ -1717,7 +2188,7 @@ function buildAccountRouter() {
   });
   router.get("/account/bootstrap", requireAuth, async (req, res) => {
     const authUser = req.user;
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({
         user: null,
         sessions: [],
@@ -1750,7 +2221,7 @@ function buildAccountRouter() {
     }
   });
   router.put("/account/chats/:sessionId", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -1775,7 +2246,7 @@ function buildAccountRouter() {
     }
   });
   router.post("/account/chats/batch", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -1799,7 +2270,7 @@ function buildAccountRouter() {
     }
   });
   router.delete("/account/chats/:sessionId", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -1819,7 +2290,7 @@ function buildAccountRouter() {
     }
   });
   router.put("/account/memories", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -1839,7 +2310,7 @@ function buildAccountRouter() {
     }
   });
   router.delete("/account/memories/:memoryId", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ ok: true, sqlSynced: false });
       return;
     }
@@ -1855,7 +2326,7 @@ function buildAccountRouter() {
     }
   });
   router.get("/account/workspace/:workspace", requireAuth, async (req, res) => {
-    if (!isSqlConfigured()) {
+    if (!isAccountStoreConfigured()) {
       res.json({ items: [], sqlSynced: false });
       return;
     }
@@ -1874,7 +2345,7 @@ function buildAccountRouter() {
     "/account/workspace/:workspace/:itemId",
     requireAuth,
     async (req, res) => {
-      if (!isSqlConfigured()) {
+      if (!isAccountStoreConfigured()) {
         res.json({ ok: true, sqlSynced: false });
         return;
       }
@@ -1910,7 +2381,7 @@ function buildAccountRouter() {
     "/account/workspace/:workspace/:itemId",
     requireAuth,
     async (req, res) => {
-      if (!isSqlConfigured()) {
+      if (!isAccountStoreConfigured()) {
         res.json({ ok: true, sqlSynced: false });
         return;
       }
@@ -1932,18 +2403,18 @@ function buildAccountRouter() {
 // server/documentRouter.ts
 import { GoogleGenAI, Type } from "@google/genai";
 import express2 from "express";
-import fs3 from "fs";
+import fs4 from "fs";
 import multer from "multer";
 import os3 from "os";
-import path4 from "path";
+import path5 from "path";
 import Papa3 from "papaparse";
 
 // server/documentEngine.ts
 import { createRequire } from "module";
-import crypto6 from "crypto";
-import fs from "fs";
+import crypto7 from "crypto";
+import fs2 from "fs";
 import os from "os";
-import path2 from "path";
+import path3 from "path";
 import {
   AlignmentType,
   BorderStyle,
@@ -1970,8 +2441,8 @@ import Papa2 from "papaparse";
 import { degrees, PDFDocument as PDFDocument2, rgb, StandardFonts } from "pdf-lib";
 
 // server/documentValidator.ts
-import crypto5 from "crypto";
-import path from "path";
+import crypto6 from "crypto";
+import path2 from "path";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import mammoth from "mammoth";
@@ -1989,7 +2460,7 @@ function cleanHexColor(input, fallback = "1D4ED8") {
   return fallback;
 }
 function sha256Buffer(buffer) {
-  return crypto5.createHash("sha256").update(buffer).digest("hex");
+  return crypto6.createHash("sha256").update(buffer).digest("hex");
 }
 function inspectBinarySignature(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) return "EMPTY";
@@ -2081,11 +2552,11 @@ function checkXmlWellFormed(xml, entryName = "xml") {
 function resolveOoxmlRelTarget(relsEntryPath, rawTarget) {
   const normalizedTarget = rawTarget.replace(/\\/g, "/");
   if (normalizedTarget.startsWith("/")) {
-    return path.posix.normalize(normalizedTarget).replace(/^\/+/, "");
+    return path2.posix.normalize(normalizedTarget).replace(/^\/+/, "");
   }
   const parts = relsEntryPath.split("/");
   const baseDir = parts.length === 2 && parts[0] === "_rels" ? "" : parts.slice(0, -2).join("/");
-  return path.posix.normalize(baseDir ? `${baseDir}/${normalizedTarget}` : normalizedTarget).replace(/^\/+/, "");
+  return path2.posix.normalize(baseDir ? `${baseDir}/${normalizedTarget}` : normalizedTarget).replace(/^\/+/, "");
 }
 async function normalizeAndRepairPptxBuffer(rawBuffer) {
   const zip = await JSZip.loadAsync(rawBuffer);
@@ -2124,7 +2595,7 @@ async function normalizeAndRepairPptxBuffer(rawBuffer) {
         (full, prefix, absTarget, suffix) => {
           if (/TargetMode="External"/i.test(full)) return full;
           const cleanAbs = absTarget.replace(/^\/+/, "");
-          const relTarget = baseDir ? path.posix.relative(baseDir, cleanAbs) : cleanAbs;
+          const relTarget = baseDir ? path2.posix.relative(baseDir, cleanAbs) : cleanAbs;
           return `${prefix}${relTarget}${suffix}`;
         }
       );
@@ -2533,22 +3004,22 @@ var SUPPORTED_FORMATS = new Set(
 );
 function resolveWritableVaultRoot() {
   if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-    return path2.join(os.tmpdir(), "metis-storage", "documents");
+    return path3.join(os.tmpdir(), "metis-storage", "documents");
   }
-  const localRoot = path2.resolve(process.cwd(), "storage", "documents");
+  const localRoot = path3.resolve(process.cwd(), "storage", "documents");
   try {
-    fs.mkdirSync(localRoot, { recursive: true });
-    fs.accessSync(localRoot, fs.constants.W_OK);
+    fs2.mkdirSync(localRoot, { recursive: true });
+    fs2.accessSync(localRoot, fs2.constants.W_OK);
     return localRoot;
   } catch {
-    return path2.join(os.tmpdir(), "metis-storage", "documents");
+    return path3.join(os.tmpdir(), "metis-storage", "documents");
   }
 }
 var VAULT_ROOT = resolveWritableVaultRoot();
-var INDEX_FILE = path2.join(VAULT_ROOT, "index.json");
+var INDEX_FILE = path3.join(VAULT_ROOT, "index.json");
 function ensureVaultDir() {
-  if (!fs.existsSync(VAULT_ROOT)) {
-    fs.mkdirSync(VAULT_ROOT, { recursive: true });
+  if (!fs2.existsSync(VAULT_ROOT)) {
+    fs2.mkdirSync(VAULT_ROOT, { recursive: true });
   }
 }
 function isValidVaultId(id) {
@@ -2556,9 +3027,9 @@ function isValidVaultId(id) {
 }
 function resolveVaultFilePath(storedFileName) {
   ensureVaultDir();
-  const base = path2.basename(storedFileName);
-  const resolved = path2.resolve(VAULT_ROOT, base);
-  if (!resolved.startsWith(VAULT_ROOT + path2.sep)) {
+  const base = path3.basename(storedFileName);
+  const resolved = path3.resolve(VAULT_ROOT, base);
+  if (!resolved.startsWith(VAULT_ROOT + path3.sep)) {
     throw new Error("Invalid file path reference.");
   }
   return resolved;
@@ -2589,17 +3060,17 @@ var DEFAULT_FOLDERS = [
 function writeVaultIndex(data) {
   ensureVaultDir();
   const tmpPath = `${INDEX_FILE}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
-  fs.renameSync(tmpPath, INDEX_FILE);
+  fs2.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  fs2.renameSync(tmpPath, INDEX_FILE);
 }
 function readVaultIndex() {
   ensureVaultDir();
   let data;
-  if (!fs.existsSync(INDEX_FILE)) {
+  if (!fs2.existsSync(INDEX_FILE)) {
     data = { documents: [], folders: DEFAULT_FOLDERS.map((f) => ({ ...f })) };
   } else {
     try {
-      const raw = fs.readFileSync(INDEX_FILE, "utf8");
+      const raw = fs2.readFileSync(INDEX_FILE, "utf8");
       const parsed = JSON.parse(raw);
       data = {
         documents: Array.isArray(parsed.documents) ? parsed.documents : [],
@@ -2611,7 +3082,7 @@ function readVaultIndex() {
   }
   try {
     const indexedFiles = new Set(data.documents.map((d) => d.storedFileName));
-    const diskEntries = fs.readdirSync(VAULT_ROOT);
+    const diskEntries = fs2.readdirSync(VAULT_ROOT);
     let recovered = false;
     for (const entry of diskEntries) {
       if (entry === "index.json" || entry.endsWith(".tmp")) continue;
@@ -2622,7 +3093,7 @@ function readVaultIndex() {
       const ext = rawExt.toLowerCase();
       if (!SUPPORTED_FORMATS.has(ext)) continue;
       const fullPath = resolveVaultFilePath(entry);
-      const stat = fs.statSync(fullPath);
+      const stat = fs2.statSync(fullPath);
       if (!stat.isFile() || stat.size <= 0) continue;
       data.documents.push({
         id: docId,
@@ -2652,7 +3123,7 @@ function listVaultData() {
   const validDocs = data.documents.filter((doc) => {
     try {
       const p = resolveVaultFilePath(doc.storedFileName);
-      return fs.existsSync(p) && fs.statSync(p).size > 0;
+      return fs2.existsSync(p) && fs2.statSync(p).size > 0;
     } catch {
       return false;
     }
@@ -2677,12 +3148,12 @@ function writeBinaryFileAtomic(targetPath, buffer) {
     throw new Error("Refusing to write an empty document buffer to disk.");
   }
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, buffer);
-  fs.renameSync(tmpPath, targetPath);
-  const readBack = fs.readFileSync(targetPath);
+  fs2.writeFileSync(tmpPath, buffer);
+  fs2.renameSync(tmpPath, targetPath);
+  const readBack = fs2.readFileSync(targetPath);
   if (readBack.length !== buffer.length || sha256Buffer(readBack) !== sha256Buffer(buffer)) {
     try {
-      fs.unlinkSync(targetPath);
+      fs2.unlinkSync(targetPath);
     } catch {
     }
     throw new Error("Disk write verification failed: stored binary does not match generated buffer.");
@@ -2715,7 +3186,7 @@ function saveBufferToVault(params) {
       return existing;
     }
   }
-  const id = `doc_${crypto6.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const id = `doc_${crypto7.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const storedFileName = `${id}.${params.format}`;
   const fullPath = resolveVaultFilePath(storedFileName);
   writeBinaryFileAtomic(fullPath, params.buffer);
@@ -2797,7 +3268,7 @@ function deleteVaultDocument(id) {
   const [removed] = index.documents.splice(idx, 1);
   try {
     const filePath = resolveVaultFilePath(removed.storedFileName);
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    if (fs2.existsSync(filePath)) fs2.unlinkSync(filePath);
   } catch {
   }
   writeVaultIndex(index);
@@ -2807,7 +3278,7 @@ function createVaultFolder(name, color = "#1D4ED8") {
   const index = readVaultIndex();
   const now = Date.now();
   const folder = {
-    id: `folder_${crypto6.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+    id: `folder_${crypto7.randomUUID().replace(/-/g, "").slice(0, 14)}`,
     name: name.trim().slice(0, 80) || "Untitled Folder",
     color: color.trim().slice(0, 30) || "#1D4ED8",
     createdAt: now,
@@ -2881,7 +3352,7 @@ function toWinAnsiSafe(input) {
   return safe;
 }
 function detectFormatFromFilename(fileName, mimeType = "") {
-  const ext = path2.extname(fileName || "").replace(".", "").toLowerCase();
+  const ext = path3.extname(fileName || "").replace(".", "").toLowerCase();
   if (SUPPORTED_FORMATS.has(ext)) {
     return ext;
   }
@@ -5181,9 +5652,9 @@ async function runPdfToolkitOp(params) {
 }
 
 // server/documentIntegritySuite.ts
-import fs2 from "fs";
+import fs3 from "fs";
 import os2 from "os";
-import path3 from "path";
+import path4 from "path";
 var SAMPLE_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAFElEQVR4nGP4z8DwH4b/M2CAAQAAzQ8B/4W4s2wAAAAASUVORK5CYII=";
 function buildComprehensiveTestSpec() {
   return {
@@ -5380,7 +5851,7 @@ async function runDocumentIntegritySuite(formatsToTest) {
   const embeddedImages = [
     { label: "Figure 1: Verified Embedded PNG Asset", bytes: pngBytes, mimeType: "image/png" }
   ];
-  const tmpDir = fs2.mkdtempSync(path3.join(os2.tmpdir(), "metis-doc-qa-"));
+  const tmpDir = fs3.mkdtempSync(path4.join(os2.tmpdir(), "metis-doc-qa-"));
   const results = [];
   try {
     for (const fmt of targetFormats) {
@@ -5417,9 +5888,9 @@ async function runDocumentIntegritySuite(formatsToTest) {
         } else {
           buffer = (await renderStructuredSpecToFormat(spec, fmt, embeddedImages)).buffer;
         }
-        const diskPath = path3.join(tmpDir, `qa_test.${fmt}`);
-        fs2.writeFileSync(diskPath, buffer);
-        const readBack = fs2.readFileSync(diskPath);
+        const diskPath = path4.join(tmpDir, `qa_test.${fmt}`);
+        fs3.writeFileSync(diskPath, buffer);
+        const readBack = fs3.readFileSync(diskPath);
         diskRoundTripOk = readBack.length === buffer.length && sha256Buffer(readBack) === sha256Buffer(buffer);
         if (!diskRoundTripOk) {
           errors.push("Disk write/readback hash mismatch.");
@@ -5460,7 +5931,7 @@ async function runDocumentIntegritySuite(formatsToTest) {
     }
   } finally {
     try {
-      fs2.rmSync(tmpDir, { recursive: true, force: true });
+      fs3.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
     }
   }
@@ -5477,9 +5948,9 @@ async function runDocumentIntegritySuite(formatsToTest) {
 }
 
 // server/documentRouter.ts
-var uploadTmpDir = path4.join(os3.tmpdir(), "metis-doc-uploads");
-if (!fs3.existsSync(uploadTmpDir)) {
-  fs3.mkdirSync(uploadTmpDir, { recursive: true });
+var uploadTmpDir = path5.join(os3.tmpdir(), "metis-doc-uploads");
+if (!fs4.existsSync(uploadTmpDir)) {
+  fs4.mkdirSync(uploadTmpDir, { recursive: true });
 }
 var docUpload = multer({
   dest: uploadTmpDir,
@@ -5493,7 +5964,7 @@ function cleanupFiles(files) {
   const list = !files ? [] : Array.isArray(files) ? files : [files];
   for (const f of list) {
     if (f?.path) {
-      fs3.promises.unlink(f.path).catch(() => {
+      fs4.promises.unlink(f.path).catch(() => {
       });
     }
   }
@@ -5521,10 +5992,10 @@ function getDocAiClient() {
   return cachedDocAi;
 }
 var DOC_MODEL_CHAIN = [
+  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-4-hydrogen",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite"
+  "gemini-3.5-flash",
+  "gemini-4-hydrogen"
 ];
 function parseAiJson(raw) {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
@@ -5591,8 +6062,8 @@ function serializeDocForClient(meta, includeInline = true) {
   if (includeInline && meta.storedFileName && meta.sizeBytes <= MAX_INLINE_DOC_BYTES) {
     try {
       const filePath = resolveVaultFilePath(meta.storedFileName);
-      if (fs3.existsSync(filePath)) {
-        const buf = fs3.readFileSync(filePath);
+      if (fs4.existsSync(filePath)) {
+        const buf = fs4.readFileSync(filePath);
         if (buf.length <= MAX_INLINE_DOC_BYTES) {
           inlineBase64 = buf.toString("base64");
         }
@@ -5904,7 +6375,7 @@ function buildDocumentRouter() {
         res.status(400).json({ error: "Select a file to upload." });
         return;
       }
-      const buffer = fs3.readFileSync(file.path);
+      const buffer = fs4.readFileSync(file.path);
       const format = detectFormatFromFilename(file.originalname, file.mimetype);
       const extracted = await extractDocumentContent(buffer, format);
       const folderId = String(req.body?.folderId || "folder_general");
@@ -5957,11 +6428,11 @@ function buildDocumentRouter() {
         return;
       }
       const filePath = resolveVaultFilePath(meta.storedFileName);
-      if (!fs3.existsSync(filePath)) {
+      if (!fs4.existsSync(filePath)) {
         res.status(404).json({ error: "Stored document file is unavailable." });
         return;
       }
-      const buffer = fs3.readFileSync(filePath);
+      const buffer = fs4.readFileSync(filePath);
       const validation = await validateDocumentBuffer(buffer, meta.format);
       res.json({ documentId: meta.id, name: meta.name, validation });
     } catch (err) {
@@ -5983,11 +6454,11 @@ function buildDocumentRouter() {
         return;
       }
       const filePath = resolveVaultFilePath(meta.storedFileName);
-      if (!fs3.existsSync(filePath)) {
+      if (!fs4.existsSync(filePath)) {
         res.status(404).json({ error: "Stored document file is unavailable." });
         return;
       }
-      let buffer = fs3.readFileSync(filePath);
+      let buffer = fs4.readFileSync(filePath);
       if (buffer.length === 0) {
         res.status(500).json({ error: "Stored document is empty (0 bytes)." });
         return;
@@ -5998,7 +6469,7 @@ function buildDocumentRouter() {
           const repaired = await normalizeAndRepairPptxBuffer(buffer);
           const recheck = await validateDocumentBuffer(repaired, "pptx");
           if (recheck.valid) {
-            fs3.writeFileSync(filePath, repaired);
+            fs4.writeFileSync(filePath, repaired);
             buffer = repaired;
             validation = recheck;
           }
@@ -6047,18 +6518,18 @@ function buildDocumentRouter() {
         return;
       }
       const filePath = resolveVaultFilePath(meta.storedFileName);
-      if (!fs3.existsSync(filePath)) {
+      if (!fs4.existsSync(filePath)) {
         res.status(404).json({ error: "Stored document file is unavailable." });
         return;
       }
-      let buffer = fs3.readFileSync(filePath);
+      let buffer = fs4.readFileSync(filePath);
       let validation = await validateDocumentBuffer(buffer, meta.format);
       if (!validation.valid && meta.format === "pptx") {
         try {
           const repaired = await normalizeAndRepairPptxBuffer(buffer);
           const recheck = await validateDocumentBuffer(repaired, "pptx");
           if (recheck.valid) {
-            fs3.writeFileSync(filePath, repaired);
+            fs4.writeFileSync(filePath, repaired);
             buffer = repaired;
             validation = recheck;
           }
@@ -6154,7 +6625,7 @@ function buildDocumentRouter() {
       const sourceType = body.templateId && String(body.templateId).trim() ? "template" : "generated";
       let sourceContext = String(body.sourceContext || "").trim();
       if (req.file) {
-        const buf = fs3.readFileSync(req.file.path);
+        const buf = fs4.readFileSync(req.file.path);
         const srcFmt = detectFormatFromFilename(req.file.originalname, req.file.mimetype);
         const ext = await extractDocumentContent(buf, srcFmt);
         sourceContext = `${sourceContext}
@@ -6164,7 +6635,7 @@ ${ext.text.slice(0, 45e3)}`.trim();
       } else if (body.sourceDocId && isValidVaultId(String(body.sourceDocId))) {
         const refMeta = getVaultDocument(String(body.sourceDocId));
         if (refMeta) {
-          const buf = fs3.readFileSync(resolveVaultFilePath(refMeta.storedFileName));
+          const buf = fs4.readFileSync(resolveVaultFilePath(refMeta.storedFileName));
           const ext = await extractDocumentContent(buf, refMeta.format);
           sourceContext = `${sourceContext}
 
@@ -6527,7 +6998,7 @@ Include real, substantive content with zero placeholder brackets like [Insert X]
       let sourceFmt;
       let existingFolder = "folder_general";
       if (req.file) {
-        sourceBuf = fs3.readFileSync(req.file.path);
+        sourceBuf = fs4.readFileSync(req.file.path);
         sourceName = req.file.originalname;
         sourceFmt = detectFormatFromFilename(req.file.originalname, req.file.mimetype);
       } else if (req.body?.docId && isValidVaultId(String(req.body.docId))) {
@@ -6536,7 +7007,7 @@ Include real, substantive content with zero placeholder brackets like [Insert X]
           res.status(404).json({ error: "Selected document not found." });
           return;
         }
-        sourceBuf = fs3.readFileSync(resolveVaultFilePath(meta.storedFileName));
+        sourceBuf = fs4.readFileSync(resolveVaultFilePath(meta.storedFileName));
         sourceName = meta.name;
         sourceFmt = meta.format;
         existingFolder = meta.folderId;
@@ -6547,7 +7018,7 @@ Include real, substantive content with zero placeholder brackets like [Insert X]
       const requestedOut = String(req.body?.outputFormat || "same").toLowerCase();
       const targetFormat = requestedOut !== "same" && SUPPORTED_FORMATS.has(requestedOut) ? requestedOut : sourceFmt;
       const extracted = await extractDocumentContent(sourceBuf, sourceFmt);
-      const baseStem = path4.parse(sourceName).name;
+      const baseStem = path5.parse(sourceName).name;
       if (targetFormat === "xlsx" || targetFormat === "csv" || targetFormat === "ods") {
         const editedWb = await runDocJsonAi(
           [
@@ -6718,7 +7189,7 @@ Return the complete revised document structured with headings, paragraphs, bulle
       const pdfBuffers = [];
       const imageFiles = [];
       for (const f of files) {
-        const buf = fs3.readFileSync(f.path);
+        const buf = fs4.readFileSync(f.path);
         const lower = (f.mimetype + " " + f.originalname).toLowerCase();
         if (lower.includes("png") || lower.includes("jpg") || lower.includes("jpeg")) {
           imageFiles.push({ buffer: buf, mimeType: f.mimetype || "image/png", name: f.originalname });
@@ -6729,7 +7200,7 @@ Return the complete revised document structured with headings, paragraphs, bulle
       if (req.body?.docId && isValidVaultId(String(req.body.docId))) {
         const meta = getVaultDocument(String(req.body.docId));
         if (meta && meta.format === "pdf") {
-          pdfBuffers.unshift(fs3.readFileSync(resolveVaultFilePath(meta.storedFileName)));
+          pdfBuffers.unshift(fs4.readFileSync(resolveVaultFilePath(meta.storedFileName)));
         }
       }
       const result = await runPdfToolkitOp({
@@ -6780,7 +7251,7 @@ Return the complete revised document structured with headings, paragraphs, bulle
       let sourceBuffers = [];
       if (files.length > 0) {
         sourceBuffers = files.map((f) => ({
-          buffer: fs3.readFileSync(f.path),
+          buffer: fs4.readFileSync(f.path),
           name: f.originalname,
           mimeType: f.mimetype || ""
         }));
@@ -6792,7 +7263,7 @@ Return the complete revised document structured with headings, paragraphs, bulle
         }
         sourceBuffers = [
           {
-            buffer: fs3.readFileSync(resolveVaultFilePath(meta.storedFileName)),
+            buffer: fs4.readFileSync(resolveVaultFilePath(meta.storedFileName)),
             name: meta.name,
             mimeType: meta.mimeType
           }
@@ -6819,7 +7290,7 @@ Return the complete revised document structured with headings, paragraphs, bulle
           pdfBuffers: [],
           imageFiles: validImg
         });
-        const stem = path4.parse(validImg[0].name).name;
+        const stem = path5.parse(validImg[0].name).name;
         const { meta: saved2 } = await saveValidatedBufferToVault({
           buffer: pdfRes.buffer,
           name: validImg.length > 1 ? `${stem} + ${validImg.length - 1} Images` : stem,
@@ -6836,7 +7307,7 @@ Return the complete revised document structured with headings, paragraphs, bulle
       }
       const primary = sourceBuffers[0];
       const sourceFormat = detectFormatFromFilename(primary.name, primary.mimeType);
-      const baseStem = path4.parse(primary.name).name;
+      const baseStem = path5.parse(primary.name).name;
       const extracted = await extractDocumentContent(primary.buffer, sourceFormat);
       let formattingNotice = `Converted ${sourceFormat.toUpperCase()} to ${targetFormat.toUpperCase()} preserving document text and structure.`;
       if (sourceFormat === "pdf" && targetFormat === "docx") {
@@ -6959,7 +7430,7 @@ ${extracted.text.slice(0, 32e3)}`,
       }
       const docs = [];
       for (const f of files) {
-        const buf = fs3.readFileSync(f.path);
+        const buf = fs4.readFileSync(f.path);
         const fmt = detectFormatFromFilename(f.originalname, f.mimetype);
         const ext = await extractDocumentContent(buf, fmt);
         docs.push({ name: f.originalname, format: fmt, text: ext.text, pageCount: ext.pageCount });
@@ -6968,7 +7439,7 @@ ${extracted.text.slice(0, 32e3)}`,
         if (!isValidVaultId(id)) continue;
         const meta = getVaultDocument(id);
         if (!meta) continue;
-        const buf = fs3.readFileSync(resolveVaultFilePath(meta.storedFileName));
+        const buf = fs4.readFileSync(resolveVaultFilePath(meta.storedFileName));
         const ext = await extractDocumentContent(buf, meta.format);
         docs.push({ name: meta.name, format: meta.format, text: ext.text, pageCount: ext.pageCount });
       }
@@ -7018,7 +7489,7 @@ ${docBundle}`,
         const { buffer } = await renderStructuredSpecToFormat(fullSpec, safeFmt);
         const { meta: saved } = await saveValidatedBufferToVault({
           buffer,
-          name: `${path4.parse(docs[0].name).name} (${targetPages}-Page Summary)`,
+          name: `${path5.parse(docs[0].name).name} (${targetPages}-Page Summary)`,
           format: safeFmt,
           sourceType: "generated",
           folderId: "folder_reports",
@@ -7262,7 +7733,7 @@ Rules:`,
       );
       let attachedContext = "";
       for (const m of attachedMetas.slice(0, 3)) {
-        const buf = fs3.readFileSync(resolveVaultFilePath(m.storedFileName));
+        const buf = fs4.readFileSync(resolveVaultFilePath(m.storedFileName));
         const ext = await extractDocumentContent(buf, m.format);
         attachedContext += `
 === ${m.name} ===
@@ -7454,36 +7925,96 @@ ${attachedContext}`,
 // server/musicRouter.ts
 import { GoogleGenAI as GoogleGenAI2, Type as Type2 } from "@google/genai";
 import express3 from "express";
-import fs5 from "fs";
+import fs6 from "fs";
 import multer2 from "multer";
 import os5 from "os";
-import path6 from "path";
+import path7 from "path";
 
 // server/musicEngine.ts
 import { execFile } from "child_process";
-import crypto7 from "crypto";
-import fs4 from "fs";
+import crypto8 from "crypto";
+import fs5 from "fs";
 import os4 from "os";
-import path5 from "path";
+import path6 from "path";
 import { promisify } from "util";
 import * as midiNs from "@tonejs/midi";
 var Midi2 = midiNs.Midi || midiNs.default.Midi;
 var execFileAsync = promisify(execFile);
-var FFMPEG_BIN = "/usr/bin/ffmpeg";
-var FFPROBE_BIN = "/usr/bin/ffprobe";
-function isFfmpegAvailable() {
-  try {
-    return fs4.existsSync(FFMPEG_BIN);
-  } catch {
-    return false;
+function resolveBinary(envVar, unixDefaults, cmdName) {
+  const fromEnv = (process.env[envVar] || "").trim();
+  if (fromEnv && fs5.existsSync(fromEnv)) return fromEnv;
+  for (const candidate of unixDefaults) {
+    if (fs5.existsSync(candidate)) return candidate;
   }
+  const pathEnv = process.env.PATH || "";
+  const isWin = process.platform === "win32";
+  const names = isWin ? [`${cmdName}.exe`, cmdName] : [cmdName];
+  for (const dir of pathEnv.split(path6.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const full = path6.join(dir, name);
+      try {
+        if (fs5.existsSync(full) && fs5.statSync(full).isFile()) {
+          return full;
+        }
+      } catch {
+      }
+    }
+  }
+  if (isWin) {
+    const localAppData = process.env.LOCALAPPDATA || "";
+    const candidates = [
+      localAppData ? path6.join(localAppData, "Microsoft", "WinGet", "Links") : "",
+      "C:\\ffmpeg\\bin",
+      "C:\\ProgramData\\chocolatey\\bin"
+    ].filter(Boolean);
+    const wingetPkgDir = localAppData ? path6.join(localAppData, "Microsoft", "WinGet", "Packages") : "";
+    if (wingetPkgDir && fs5.existsSync(wingetPkgDir)) {
+      try {
+        for (const pkg of fs5.readdirSync(wingetPkgDir)) {
+          if (!pkg.toLowerCase().includes("ffmpeg")) continue;
+          const pkgPath = path6.join(wingetPkgDir, pkg);
+          candidates.push(path6.join(pkgPath, "bin"));
+          for (const sub of fs5.readdirSync(pkgPath)) {
+            candidates.push(path6.join(pkgPath, sub, "bin"));
+          }
+        }
+      } catch {
+      }
+    }
+    for (const dir of candidates) {
+      for (const name of names) {
+        const full = path6.join(dir, name);
+        try {
+          if (fs5.existsSync(full) && fs5.statSync(full).isFile()) {
+            return full;
+          }
+        } catch {
+        }
+      }
+    }
+  }
+  return null;
 }
-function isFfprobeAvailable() {
-  try {
-    return fs4.existsSync(FFPROBE_BIN);
-  } catch {
-    return false;
+var FFMPEG_BIN = resolveBinary(
+  "FFMPEG_PATH",
+  ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"],
+  "ffmpeg"
+);
+var FFPROBE_BIN = resolveBinary(
+  "FFPROBE_PATH",
+  ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe", "/opt/homebrew/bin/ffprobe"],
+  "ffprobe"
+);
+function isFfmpegAvailable() {
+  return Boolean(FFMPEG_BIN);
+}
+function detectAudioFormatFromPath(filePath, fallback = "wav") {
+  const ext = path6.extname(filePath).replace(".", "").toLowerCase();
+  if (ext === "mp3" || ext === "wav" || ext === "flac" || ext === "ogg" || ext === "m4a") {
+    return ext;
   }
+  return fallback;
 }
 var AUDIO_MIME_MAP = {
   mp3: "audio/mpeg",
@@ -7496,22 +8027,22 @@ var AUDIO_MIME_MAP = {
 };
 function resolveWritableMusicRoot() {
   if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-    return path5.join(os4.tmpdir(), "metis-storage", "music");
+    return path6.join(os4.tmpdir(), "metis-storage", "music");
   }
-  const localRoot = path5.resolve(process.cwd(), "storage", "music");
+  const localRoot = path6.resolve(process.cwd(), "storage", "music");
   try {
-    fs4.mkdirSync(localRoot, { recursive: true });
-    fs4.accessSync(localRoot, fs4.constants.W_OK);
+    fs5.mkdirSync(localRoot, { recursive: true });
+    fs5.accessSync(localRoot, fs5.constants.W_OK);
     return localRoot;
   } catch {
-    return path5.join(os4.tmpdir(), "metis-storage", "music");
+    return path6.join(os4.tmpdir(), "metis-storage", "music");
   }
 }
 var MUSIC_VAULT_ROOT = resolveWritableMusicRoot();
-var INDEX_FILE2 = path5.join(MUSIC_VAULT_ROOT, "vault-index.json");
+var INDEX_FILE2 = path6.join(MUSIC_VAULT_ROOT, "vault-index.json");
 function ensureMusicVaultDir() {
-  if (!fs4.existsSync(MUSIC_VAULT_ROOT)) {
-    fs4.mkdirSync(MUSIC_VAULT_ROOT, { recursive: true });
+  if (!fs5.existsSync(MUSIC_VAULT_ROOT)) {
+    fs5.mkdirSync(MUSIC_VAULT_ROOT, { recursive: true });
   }
 }
 function isValidMusicId(id) {
@@ -7519,9 +8050,9 @@ function isValidMusicId(id) {
 }
 function resolveMusicPath(fileName) {
   ensureMusicVaultDir();
-  const base = path5.basename(fileName);
-  const resolved = path5.resolve(MUSIC_VAULT_ROOT, base);
-  if (!resolved.startsWith(MUSIC_VAULT_ROOT + path5.sep)) {
+  const base = path6.basename(fileName);
+  const resolved = path6.resolve(MUSIC_VAULT_ROOT, base);
+  if (!resolved.startsWith(MUSIC_VAULT_ROOT + path6.sep)) {
     throw new Error("Invalid music storage path.");
   }
   return resolved;
@@ -7555,13 +8086,13 @@ function readMusicIndex() {
       updatedAt: Date.now()
     }
   ];
-  if (!fs4.existsSync(INDEX_FILE2)) {
+  if (!fs5.existsSync(INDEX_FILE2)) {
     const initial = { folders: defaultFolders, tracks: [] };
-    fs4.writeFileSync(INDEX_FILE2, JSON.stringify(initial, null, 2), "utf8");
+    fs5.writeFileSync(INDEX_FILE2, JSON.stringify(initial, null, 2), "utf8");
     return initial;
   }
   try {
-    const parsed = JSON.parse(fs4.readFileSync(INDEX_FILE2, "utf8"));
+    const parsed = JSON.parse(fs5.readFileSync(INDEX_FILE2, "utf8"));
     return {
       folders: Array.isArray(parsed.folders) && parsed.folders.length > 0 ? parsed.folders : defaultFolders,
       tracks: Array.isArray(parsed.tracks) ? parsed.tracks : []
@@ -7572,7 +8103,7 @@ function readMusicIndex() {
 }
 function writeMusicIndex(index) {
   ensureMusicVaultDir();
-  fs4.writeFileSync(INDEX_FILE2, JSON.stringify(index, null, 2), "utf8");
+  fs5.writeFileSync(INDEX_FILE2, JSON.stringify(index, null, 2), "utf8");
 }
 function listMusicVault() {
   const idx = readMusicIndex();
@@ -7580,7 +8111,7 @@ function listMusicVault() {
     if (t.sourceType === "lyrics" && !t.storedFileName) return true;
     if (!t.storedFileName) return false;
     try {
-      return fs4.existsSync(resolveMusicPath(t.storedFileName));
+      return fs5.existsSync(resolveMusicPath(t.storedFileName));
     } catch {
       return false;
     }
@@ -7598,7 +8129,7 @@ function getMusicTrack(id) {
 function createMusicFolder(name, color = "#1D4ED8") {
   const idx = readMusicIndex();
   const folder = {
-    id: `mfolder_${crypto7.randomBytes(6).toString("hex")}`,
+    id: `mfolder_${crypto8.randomBytes(6).toString("hex")}`,
     name: String(name || "New Folder").trim().slice(0, 60) || "New Folder",
     color: /^#[0-9a-fA-F]{6}$/.test(color) ? color : "#1D4ED8",
     createdAt: Date.now(),
@@ -7622,14 +8153,14 @@ function deleteMusicFolder(folderId) {
 }
 function saveAudioToVault(params) {
   ensureMusicVaultDir();
-  const id = `trk_${crypto7.randomBytes(8).toString("hex")}`;
+  const id = `trk_${crypto8.randomBytes(8).toString("hex")}`;
   const storedFileName = `${id}.${params.format}`;
   const filePath = resolveMusicPath(storedFileName);
-  fs4.writeFileSync(filePath, params.buffer);
+  fs5.writeFileSync(filePath, params.buffer);
   let midiFileName;
   if (params.midiBuffer && params.midiBuffer.length > 0) {
     midiFileName = `${id}.mid`;
-    fs4.writeFileSync(resolveMusicPath(midiFileName), params.midiBuffer);
+    fs5.writeFileSync(resolveMusicPath(midiFileName), params.midiBuffer);
   }
   const now = Date.now();
   const meta = {
@@ -7700,12 +8231,12 @@ function duplicateMusicTrack(id) {
   const src = getMusicTrack(id);
   if (!src) return null;
   const srcPath = resolveMusicPath(src.storedFileName);
-  if (!fs4.existsSync(srcPath)) return null;
-  const buf = fs4.readFileSync(srcPath);
+  if (!fs5.existsSync(srcPath)) return null;
+  const buf = fs5.readFileSync(srcPath);
   let midiBuf;
   if (src.midiFileName) {
     const mp = resolveMusicPath(src.midiFileName);
-    if (fs4.existsSync(mp)) midiBuf = fs4.readFileSync(mp);
+    if (fs5.existsSync(mp)) midiBuf = fs5.readFileSync(mp);
   }
   return saveAudioToVault({
     buffer: buf,
@@ -7738,14 +8269,14 @@ function deleteMusicTrack(id) {
   if (target.storedFileName) {
     try {
       const p = resolveMusicPath(target.storedFileName);
-      if (fs4.existsSync(p)) fs4.unlinkSync(p);
+      if (fs5.existsSync(p)) fs5.unlinkSync(p);
     } catch {
     }
   }
   if (target.midiFileName) {
     try {
       const mp = resolveMusicPath(target.midiFileName);
-      if (fs4.existsSync(mp)) fs4.unlinkSync(mp);
+      if (fs5.existsSync(mp)) fs5.unlinkSync(mp);
     } catch {
     }
   }
@@ -7836,7 +8367,7 @@ function resampleStereo(left, right, srcRate, dstRate) {
 }
 function estimateWavDurationSec(filePath) {
   try {
-    const buf = fs4.readFileSync(filePath);
+    const buf = fs5.readFileSync(filePath);
     const decoded = decodeWavBufferToStereo(buf);
     if (decoded) return decoded.durationSec;
     return Math.max(1, Math.round(buf.length / 32e3 * 10) / 10);
@@ -7845,13 +8376,16 @@ function estimateWavDurationSec(filePath) {
   }
 }
 async function runFfmpeg(args) {
+  if (!FFMPEG_BIN) {
+    throw new Error("FFmpeg is not installed on this server.");
+  }
   await execFileAsync(FFMPEG_BIN, ["-y", "-hide_banner", "-loglevel", "error", ...args], {
     timeout: 75e3,
     maxBuffer: 10 * 1024 * 1024
   });
 }
 async function probeAudioDuration(filePath) {
-  if (isFfprobeAvailable()) {
+  if (FFPROBE_BIN) {
     try {
       const { stdout } = await execFileAsync(
         FFPROBE_BIN,
@@ -7875,7 +8409,7 @@ async function probeAudioDuration(filePath) {
 }
 async function convertAudioBuffer(params) {
   if (!isFfmpegAvailable()) {
-    const raw = fs4.readFileSync(params.inputPath);
+    const raw = fs5.readFileSync(params.inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (decoded) {
       const sr2 = params.sampleRate || decoded.sampleRate;
@@ -7883,7 +8417,7 @@ async function convertAudioBuffer(params) {
       const wav = encodeStereoWav(resampled.left, resampled.right, sr2);
       return { buffer: wav, durationSec: decoded.durationSec, actualFormat: "wav" };
     }
-    const ext = path5.extname(params.inputPath).replace(".", "").toLowerCase();
+    const ext = path6.extname(params.inputPath).replace(".", "").toLowerCase();
     const detectedFmt = ext === "mp3" || ext === "wav" || ext === "flac" || ext === "ogg" || ext === "m4a" ? ext : "wav";
     return {
       buffer: raw,
@@ -7891,7 +8425,7 @@ async function convertAudioBuffer(params) {
       actualFormat: detectedFmt
     };
   }
-  const tmpOut = resolveMusicPath(`tmp_conv_${crypto7.randomBytes(6).toString("hex")}.${params.targetFormat}`);
+  const tmpOut = resolveMusicPath(`tmp_conv_${crypto8.randomBytes(6).toString("hex")}.${params.targetFormat}`);
   const sr = [22050, 44100, 48e3].includes(Number(params.sampleRate)) ? Number(params.sampleRate) : 44100;
   const br = [128, 192, 256, 320].includes(Number(params.bitrateKbps)) ? Number(params.bitrateKbps) : 256;
   try {
@@ -7910,14 +8444,14 @@ async function convertAudioBuffer(params) {
     args.push(tmpOut);
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
-    const buffer = fs4.readFileSync(tmpOut);
+    const buffer = fs5.readFileSync(tmpOut);
     return { buffer, durationSec, actualFormat: params.targetFormat };
   } finally {
-    if (fs4.existsSync(tmpOut)) fs4.unlinkSync(tmpOut);
+    if (fs5.existsSync(tmpOut)) fs5.unlinkSync(tmpOut);
   }
 }
 async function renderVisualizerMp4(params) {
-  const tmpOut = resolveMusicPath(`tmp_vis_${crypto7.randomBytes(6).toString("hex")}.mp4`);
+  const tmpOut = resolveMusicPath(`tmp_vis_${crypto8.randomBytes(6).toString("hex")}.mp4`);
   try {
     const style = params.style || "waveform";
     const filter = style === "spectrum" ? "[0:a]showfreqs=s=1280x720:mode=bar:fscale=log:ascale=cbrt:colors=0x1D4ED8|0x06B6D4,format=yuv420p[v]" : style === "circular" ? "[0:a]avectorscope=s=1280x720:mode=polar:draw=line:rc=30:gc=180:bc=240:rf=15:gf=40:bf=80,format=yuv420p[v]" : "[0:a]showwaves=s=1280x720:mode=cline:rate=30:colors=0x1D4ED8|0x06B6D4,format=yuv420p[v]";
@@ -7944,15 +8478,15 @@ async function renderVisualizerMp4(params) {
       tmpOut
     ]);
     const durationSec = await probeAudioDuration(tmpOut);
-    const buffer = fs4.readFileSync(tmpOut);
+    const buffer = fs5.readFileSync(tmpOut);
     return { buffer, durationSec };
   } finally {
-    if (fs4.existsSync(tmpOut)) fs4.unlinkSync(tmpOut);
+    if (fs5.existsSync(tmpOut)) fs5.unlinkSync(tmpOut);
   }
 }
 async function processMasteringChain(inputPath, options) {
   const fmt = options.outputFormat === "wav" ? "wav" : "mp3";
-  const tmpOut = resolveMusicPath(`tmp_master_${crypto7.randomBytes(6).toString("hex")}.${fmt}`);
+  const tmpOut = resolveMusicPath(`tmp_master_${crypto8.randomBytes(6).toString("hex")}.${fmt}`);
   const profileDefaults = {
     streaming: { lufs: -14, tp: -1, bass: 1.2, mid: 0.4, treble: 1.4, width: 1.15, compRatio: 2.5 },
     podcast: { lufs: -16, tp: -1.5, bass: -1.5, mid: 2.8, treble: 1.2, width: 1, compRatio: 3.5 },
@@ -7971,10 +8505,16 @@ async function processMasteringChain(inputPath, options) {
   const delAmt = Math.max(0, Math.min(1, Number(options.delay ?? 0)));
   const chainSummary = `Applied ${options.profile} mastering (${preset.lufs} LUFS loudness normalization, 3-band EQ [Bass ${bassDb >= 0 ? "+" : ""}${bassDb.toFixed(1)}dB, Mid ${midDb >= 0 ? "+" : ""}${midDb.toFixed(1)}dB, Treble ${trebleDb >= 0 ? "+" : ""}${trebleDb.toFixed(1)}dB], dynamics compression, stereo width ${width.toFixed(2)}x${options.noiseReduction ? ", noise reduction" : ""}${options.vocalEnhance ? ", vocal presence boost" : ""}).`;
   if (!isFfmpegAvailable()) {
-    const raw = fs4.readFileSync(inputPath);
+    const raw = fs5.readFileSync(inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (!decoded) {
-      return { buffer: raw, durationSec: estimateWavDurationSec(inputPath), chainSummary, actualFormat: "wav" };
+      const detectedFmt = detectAudioFormatFromPath(inputPath);
+      return {
+        buffer: raw,
+        durationSec: estimateWavDurationSec(inputPath),
+        chainSummary,
+        actualFormat: detectedFmt === "mp3" ? "mp3" : "wav"
+      };
     }
     const { left, right, sampleRate } = decoded;
     const bassGain = Math.pow(10, bassDb / 20);
@@ -8047,15 +8587,15 @@ async function processMasteringChain(inputPath, options) {
     ];
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
-    const buffer = fs4.readFileSync(tmpOut);
+    const buffer = fs5.readFileSync(tmpOut);
     return { buffer, durationSec, chainSummary, actualFormat: fmt };
   } finally {
-    if (fs4.existsSync(tmpOut)) fs4.unlinkSync(tmpOut);
+    if (fs5.existsSync(tmpOut)) fs5.unlinkSync(tmpOut);
   }
 }
 async function processAudioEdit(inputPath, ops) {
   const fmt = ops.outputFormat || "mp3";
-  const tmpOut = resolveMusicPath(`tmp_edit_${crypto7.randomBytes(6).toString("hex")}.${fmt}`);
+  const tmpOut = resolveMusicPath(`tmp_edit_${crypto8.randomBytes(6).toString("hex")}.${fmt}`);
   const origDur = await probeAudioDuration(inputPath) || 10;
   const startSec = Math.max(0, Number(ops.trimStartSec) || 0);
   const endSec = ops.trimEndSec && Number(ops.trimEndSec) > startSec ? Math.min(origDur, Number(ops.trimEndSec)) : origDur;
@@ -8105,10 +8645,10 @@ async function processAudioEdit(inputPath, ops) {
   }
   const summary = applied.length > 0 ? `Processed track (${startSec.toFixed(1)}s\u2013${endSec.toFixed(1)}s) with ${applied.join(", ")}.` : `Trimmed/exported track (${startSec.toFixed(1)}s\u2013${endSec.toFixed(1)}s).`;
   if (!isFfmpegAvailable()) {
-    const raw = fs4.readFileSync(inputPath);
+    const raw = fs5.readFileSync(inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (!decoded) {
-      return { buffer: raw, durationSec: origDur, summary, actualFormat: "wav" };
+      return { buffer: raw, durationSec: origDur, summary, actualFormat: detectAudioFormatFromPath(inputPath) };
     }
     const sr = decoded.sampleRate;
     const i0 = Math.max(0, Math.min(decoded.left.length - 1, Math.floor(startSec * sr)));
@@ -8178,17 +8718,17 @@ async function processAudioEdit(inputPath, ops) {
     args.push(tmpOut);
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
-    const buffer = fs4.readFileSync(tmpOut);
+    const buffer = fs5.readFileSync(tmpOut);
     return { buffer, durationSec, summary, actualFormat: fmt };
   } finally {
-    if (fs4.existsSync(tmpOut)) fs4.unlinkSync(tmpOut);
+    if (fs5.existsSync(tmpOut)) fs5.unlinkSync(tmpOut);
   }
 }
 async function mixMultitrackAudio(tracks, mode, outputFormat = "mp3") {
   if (!isFfmpegAvailable()) {
     const sr = 22050;
     const decodedList = tracks.map((t) => {
-      const dec = decodeWavBufferToStereo(fs4.readFileSync(t.filePath));
+      const dec = decodeWavBufferToStereo(fs5.readFileSync(t.filePath));
       if (!dec) return null;
       const res = resampleStereo(dec.left, dec.right, dec.sampleRate, sr);
       const start = Math.max(0, Math.floor((t.trimStartSec || 0) * sr));
@@ -8201,8 +8741,12 @@ async function mixMultitrackAudio(tracks, mode, outputFormat = "mp3") {
       };
     }).filter((x) => Boolean(x));
     if (decodedList.length === 0) {
-      const raw = fs4.readFileSync(tracks[0].filePath);
-      return { buffer: raw, durationSec: estimateWavDurationSec(tracks[0].filePath), actualFormat: "wav" };
+      const raw = fs5.readFileSync(tracks[0].filePath);
+      return {
+        buffer: raw,
+        durationSec: estimateWavDurationSec(tracks[0].filePath),
+        actualFormat: detectAudioFormatFromPath(tracks[0].filePath)
+      };
     }
     let totalLen = 0;
     if (mode === "concat") {
@@ -8231,7 +8775,7 @@ async function mixMultitrackAudio(tracks, mode, outputFormat = "mp3") {
       actualFormat: "wav"
     };
   }
-  const tmpOut = resolveMusicPath(`tmp_mix_${crypto7.randomBytes(6).toString("hex")}.${outputFormat}`);
+  const tmpOut = resolveMusicPath(`tmp_mix_${crypto8.randomBytes(6).toString("hex")}.${outputFormat}`);
   try {
     const args = [];
     for (const t of tracks) {
@@ -8270,10 +8814,10 @@ async function mixMultitrackAudio(tracks, mode, outputFormat = "mp3") {
     args.push(tmpOut);
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
-    const buffer = fs4.readFileSync(tmpOut);
+    const buffer = fs5.readFileSync(tmpOut);
     return { buffer, durationSec, actualFormat: outputFormat };
   } finally {
-    if (fs4.existsSync(tmpOut)) fs4.unlinkSync(tmpOut);
+    if (fs5.existsSync(tmpOut)) fs5.unlinkSync(tmpOut);
   }
 }
 async function processVocalTrack(params) {
@@ -8294,8 +8838,8 @@ async function processVocalTrack(params) {
     if (rev > 0.05 || params.addHarmony || params.addBackgroundLayer) {
       applySimpleStereoReverb(left, right, Math.min(0.6, rev * 0.45 + (params.addHarmony ? 0.15 : 0)), sr);
     }
-    if (params.backingTrackPath && fs4.existsSync(params.backingTrackPath)) {
-      const backDec = decodeWavBufferToStereo(fs4.readFileSync(params.backingTrackPath));
+    if (params.backingTrackPath && fs5.existsSync(params.backingTrackPath)) {
+      const backDec = decodeWavBufferToStereo(fs5.readFileSync(params.backingTrackPath));
       if (backDec) {
         const backRes = resampleStereo(backDec.left, backDec.right, backDec.sampleRate, sr);
         const backVol = Math.max(0.15, Math.min(1, Number(params.backingVolume ?? 0.42)));
@@ -8321,10 +8865,10 @@ async function processVocalTrack(params) {
       actualFormat: "wav"
     };
   }
-  const tmpIn = resolveMusicPath(`tmp_vin_${crypto7.randomBytes(6).toString("hex")}.wav`);
-  const tmpProc = resolveMusicPath(`tmp_vproc_${crypto7.randomBytes(6).toString("hex")}.mp3`);
-  const tmpMixed = resolveMusicPath(`tmp_vmix_${crypto7.randomBytes(6).toString("hex")}.mp3`);
-  fs4.writeFileSync(tmpIn, params.vocalWavBuffer);
+  const tmpIn = resolveMusicPath(`tmp_vin_${crypto8.randomBytes(6).toString("hex")}.wav`);
+  const tmpProc = resolveMusicPath(`tmp_vproc_${crypto8.randomBytes(6).toString("hex")}.mp3`);
+  const tmpMixed = resolveMusicPath(`tmp_vmix_${crypto8.randomBytes(6).toString("hex")}.mp3`);
+  fs5.writeFileSync(tmpIn, params.vocalWavBuffer);
   try {
     const filters = ["highpass=f=85"];
     const semi = Math.max(-8, Math.min(8, Number(params.pitchSemitones) || 0));
@@ -8367,7 +8911,7 @@ async function processVocalTrack(params) {
       "256k",
       tmpProc
     ]);
-    if (params.backingTrackPath && fs4.existsSync(params.backingTrackPath)) {
+    if (params.backingTrackPath && fs5.existsSync(params.backingTrackPath)) {
       const backVol = Math.max(0.15, Math.min(1, Number(params.backingVolume ?? 0.42)));
       await runFfmpeg([
         "-i",
@@ -8389,13 +8933,13 @@ async function processVocalTrack(params) {
         tmpMixed
       ]);
       const durationSec2 = await probeAudioDuration(tmpMixed);
-      return { buffer: fs4.readFileSync(tmpMixed), durationSec: durationSec2, actualFormat: "mp3" };
+      return { buffer: fs5.readFileSync(tmpMixed), durationSec: durationSec2, actualFormat: "mp3" };
     }
     const durationSec = await probeAudioDuration(tmpProc);
-    return { buffer: fs4.readFileSync(tmpProc), durationSec, actualFormat: "mp3" };
+    return { buffer: fs5.readFileSync(tmpProc), durationSec, actualFormat: "mp3" };
   } finally {
     for (const p of [tmpIn, tmpProc, tmpMixed]) {
-      if (fs4.existsSync(p)) fs4.unlinkSync(p);
+      if (fs5.existsSync(p)) fs5.unlinkSync(p);
     }
   }
 }
@@ -8404,10 +8948,16 @@ async function processRemixTransform(params) {
   const semi = Math.max(-7, Math.min(7, Number(params.pitchSemitones) || 0));
   const label = params.mode === "instrumental" ? "Center-channel vocal attenuation (instrumental stem approximation)" : params.mode === "vocal_isolate" ? "Center-band vocal frequency isolation" : params.mode === "genre_layer" ? `Layered newly composed accompaniment over your original track (tempo ${tempo.toFixed(2)}x, pitch ${semi >= 0 ? "+" : ""}${semi} st).` : `Tempo (${tempo.toFixed(2)}x) and pitch (${semi >= 0 ? "+" : ""}${semi} st) remix`;
   if (!isFfmpegAvailable()) {
-    const raw = fs4.readFileSync(params.inputPath);
+    const raw = fs5.readFileSync(params.inputPath);
     const decoded = decodeWavBufferToStereo(raw);
     if (!decoded) {
-      return { buffer: raw, durationSec: estimateWavDurationSec(params.inputPath), summary: label, actualFormat: "wav" };
+      const detectedFmt = detectAudioFormatFromPath(params.inputPath);
+      return {
+        buffer: raw,
+        durationSec: estimateWavDurationSec(params.inputPath),
+        summary: label,
+        actualFormat: detectedFmt === "mp3" ? "mp3" : "wav"
+      };
     }
     const sr = 22050;
     const res = resampleStereo(decoded.left, decoded.right, decoded.sampleRate, sr);
@@ -8459,8 +9009,8 @@ async function processRemixTransform(params) {
       actualFormat: "wav"
     };
   }
-  const tmpOut = resolveMusicPath(`tmp_rmx_${crypto7.randomBytes(6).toString("hex")}.mp3`);
-  const tmpLayer = resolveMusicPath(`tmp_rmxlayer_${crypto7.randomBytes(6).toString("hex")}.wav`);
+  const tmpOut = resolveMusicPath(`tmp_rmx_${crypto8.randomBytes(6).toString("hex")}.mp3`);
+  const tmpLayer = resolveMusicPath(`tmp_rmxlayer_${crypto8.randomBytes(6).toString("hex")}.wav`);
   try {
     const chain = [];
     if (params.mode === "instrumental") {
@@ -8477,7 +9027,7 @@ async function processRemixTransform(params) {
       chain.push(`atempo=${tempo.toFixed(3)}`);
     }
     if (params.mode === "genre_layer" && params.layerWavBuffer) {
-      fs4.writeFileSync(tmpLayer, params.layerWavBuffer);
+      fs5.writeFileSync(tmpLayer, params.layerWavBuffer);
       const baseChain = chain.length > 0 ? chain.join(",") + "," : "";
       await runFfmpeg([
         "-i",
@@ -8500,7 +9050,7 @@ async function processRemixTransform(params) {
       ]);
       const durationSec2 = await probeAudioDuration(tmpOut);
       return {
-        buffer: fs4.readFileSync(tmpOut),
+        buffer: fs5.readFileSync(tmpOut),
         durationSec: durationSec2,
         summary: label,
         actualFormat: "mp3"
@@ -8523,10 +9073,10 @@ async function processRemixTransform(params) {
       tmpOut
     ]);
     const durationSec = await probeAudioDuration(tmpOut);
-    return { buffer: fs4.readFileSync(tmpOut), durationSec, summary: label, actualFormat: "mp3" };
+    return { buffer: fs5.readFileSync(tmpOut), durationSec, summary: label, actualFormat: "mp3" };
   } finally {
     for (const p of [tmpOut, tmpLayer]) {
-      if (fs4.existsSync(p)) fs4.unlinkSync(p);
+      if (fs5.existsSync(p)) fs5.unlinkSync(p);
     }
   }
 }
@@ -8920,8 +9470,8 @@ async function renderCompositionToMp3AndMidi(spec) {
     };
   }
   const wavBuf = encodeStereoWav(left, right, sampleRate);
-  const tmpWav = resolveMusicPath(`tmp_comp_${crypto7.randomBytes(6).toString("hex")}.wav`);
-  fs4.writeFileSync(tmpWav, wavBuf);
+  const tmpWav = resolveMusicPath(`tmp_comp_${crypto8.randomBytes(6).toString("hex")}.wav`);
+  fs5.writeFileSync(tmpWav, wavBuf);
   try {
     const converted = await convertAudioBuffer({
       inputPath: tmpWav,
@@ -8936,7 +9486,7 @@ async function renderCompositionToMp3AndMidi(spec) {
       actualFormat: converted.actualFormat
     };
   } finally {
-    if (fs4.existsSync(tmpWav)) fs4.unlinkSync(tmpWav);
+    if (fs5.existsSync(tmpWav)) fs5.unlinkSync(tmpWav);
   }
 }
 async function renderBeatPatternToMp3AndMidi(pattern, loops = 4) {
@@ -8985,8 +9535,8 @@ async function renderBeatPatternToMp3AndMidi(pattern, loops = 4) {
       actualFormat: "wav"
     };
   }
-  const tmpWav = resolveMusicPath(`tmp_beat_${crypto7.randomBytes(6).toString("hex")}.wav`);
-  fs4.writeFileSync(tmpWav, wavBuf);
+  const tmpWav = resolveMusicPath(`tmp_beat_${crypto8.randomBytes(6).toString("hex")}.wav`);
+  fs5.writeFileSync(tmpWav, wavBuf);
   try {
     const converted = await convertAudioBuffer({
       inputPath: tmpWav,
@@ -9000,7 +9550,7 @@ async function renderBeatPatternToMp3AndMidi(pattern, loops = 4) {
       actualFormat: converted.actualFormat
     };
   } finally {
-    if (fs4.existsSync(tmpWav)) fs4.unlinkSync(tmpWav);
+    if (fs5.existsSync(tmpWav)) fs5.unlinkSync(tmpWav);
   }
 }
 async function renderSfxToMp3(spec) {
@@ -9083,8 +9633,8 @@ async function renderSfxToMp3(spec) {
   if (!isFfmpegAvailable()) {
     return { mp3Buffer: wavBuf, durationSec: Math.round(dur * 10) / 10, actualFormat: "wav" };
   }
-  const tmpWav = resolveMusicPath(`tmp_sfx_${crypto7.randomBytes(6).toString("hex")}.wav`);
-  fs4.writeFileSync(tmpWav, wavBuf);
+  const tmpWav = resolveMusicPath(`tmp_sfx_${crypto8.randomBytes(6).toString("hex")}.wav`);
+  fs5.writeFileSync(tmpWav, wavBuf);
   try {
     const converted = await convertAudioBuffer({
       inputPath: tmpWav,
@@ -9097,20 +9647,20 @@ async function renderSfxToMp3(spec) {
       actualFormat: converted.actualFormat
     };
   } finally {
-    if (fs4.existsSync(tmpWav)) fs4.unlinkSync(tmpWav);
+    if (fs5.existsSync(tmpWav)) fs5.unlinkSync(tmpWav);
   }
 }
 
 // server/musicRouter.ts
 var musicUpload = multer2({
-  dest: path6.join(os5.tmpdir(), "metis-music-uploads"),
+  dest: path7.join(os5.tmpdir(), "metis-music-uploads"),
   limits: { fileSize: 45 * 1024 * 1024, files: 6 }
 });
 function cleanupTempFiles(files) {
   const list = !files ? [] : Array.isArray(files) ? files : [files];
   for (const f of list) {
     if (f?.path) {
-      fs5.promises.unlink(f.path).catch(() => {
+      fs6.promises.unlink(f.path).catch(() => {
       });
     }
   }
@@ -9147,10 +9697,10 @@ function getMusicTtsClient() {
   return cachedTtsAi;
 }
 var MUSIC_TEXT_MODELS = [
+  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-4-hydrogen",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite"
+  "gemini-3.5-flash",
+  "gemini-4-hydrogen"
 ];
 function wrapPcmToWavBuffer(pcmBuffer, sampleRate = 24e3, numChannels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44);
@@ -9231,8 +9781,8 @@ function serializeTrack(meta, includeInline = true) {
   if (includeInline && meta.storedFileName && meta.sizeBytes <= MAX_INLINE_AUDIO_BYTES) {
     try {
       const audioPath = resolveMusicPath(meta.storedFileName);
-      if (fs5.existsSync(audioPath)) {
-        const buf = fs5.readFileSync(audioPath);
+      if (fs6.existsSync(audioPath)) {
+        const buf = fs6.readFileSync(audioPath);
         if (buf.length <= MAX_INLINE_AUDIO_BYTES) {
           const mime = meta.mimeType || AUDIO_MIME_MAP[meta.format] || "audio/wav";
           audioDataUrl = `data:${mime};base64,${buf.toString("base64")}`;
@@ -9244,8 +9794,8 @@ function serializeTrack(meta, includeInline = true) {
   if (includeInline && meta.midiFileName) {
     try {
       const midiPath = resolveMusicPath(meta.midiFileName);
-      if (fs5.existsSync(midiPath)) {
-        const midiBuf = fs5.readFileSync(midiPath);
+      if (fs6.existsSync(midiPath)) {
+        const midiBuf = fs6.readFileSync(midiPath);
         if (midiBuf.length <= 512e3) {
           midiDataUrl = `data:audio/midi;base64,${midiBuf.toString("base64")}`;
         }
@@ -9541,7 +10091,7 @@ function buildMusicRouter() {
         return;
       }
       const originalName = req.file.originalname || "Uploaded_Audio.wav";
-      const extRaw = path6.extname(originalName).replace(".", "").toLowerCase();
+      const extRaw = path7.extname(originalName).replace(".", "").toLowerCase();
       const sourceType = String(req.body?.sourceType || "uploaded");
       const folderId = String(req.body?.folderId || "mfolder_all");
       const title = String(req.body?.title || originalName.replace(/\.[^.]+$/, "")).trim();
@@ -9550,7 +10100,7 @@ function buildMusicRouter() {
       let durationSec = 0;
       if (["mp3", "wav", "flac", "ogg", "m4a"].includes(extRaw)) {
         finalFormat = extRaw;
-        buffer = fs5.readFileSync(req.file.path);
+        buffer = fs6.readFileSync(req.file.path);
         durationSec = await probeAudioDuration(req.file.path);
       } else {
         const converted = await convertAudioBuffer({
@@ -9597,7 +10147,7 @@ function buildMusicRouter() {
         return;
       }
       const filePath = resolveMusicPath(meta.storedFileName);
-      if (!fs5.existsSync(filePath)) {
+      if (!fs6.existsSync(filePath)) {
         res.status(404).json({ error: "Audio file missing from vault." });
         return;
       }
@@ -9630,7 +10180,7 @@ function buildMusicRouter() {
           return;
         }
         const midiPath = resolveMusicPath(meta.midiFileName);
-        if (!fs5.existsSync(midiPath)) {
+        if (!fs6.existsSync(midiPath)) {
           res.status(404).json({ error: "MIDI file not found." });
           return;
         }
@@ -9642,7 +10192,7 @@ function buildMusicRouter() {
         return;
       }
       const srcPath = resolveMusicPath(meta.storedFileName);
-      if (!fs5.existsSync(srcPath)) {
+      if (!fs6.existsSync(srcPath)) {
         res.status(404).json({ error: "Audio file unavailable." });
         return;
       }
@@ -9771,7 +10321,7 @@ ${lyrics.slice(0, 2e3)}` : "",
         let imageBase64;
         let imageMimeType;
         if (req.file) {
-          imageBase64 = fs5.readFileSync(req.file.path).toString("base64");
+          imageBase64 = fs6.readFileSync(req.file.path).toString("base64");
           imageMimeType = req.file.mimetype || "image/jpeg";
         }
         try {
@@ -9787,9 +10337,9 @@ Variation ${v + 1}: give this take a distinct melodic motif and dynamic arc.` : 
             });
             const ext = out.mimeType.includes("wav") ? "wav" : "mp3";
             const tmpPath = resolveMusicPath(`tmp_lyria_${Date.now()}_${v}.${ext}`);
-            fs5.writeFileSync(tmpPath, out.buffer);
+            fs6.writeFileSync(tmpPath, out.buffer);
             const probedDur = await probeAudioDuration(tmpPath) || (engine === "lyria-pro" ? 90 : 30);
-            fs5.unlinkSync(tmpPath);
+            fs6.unlinkSync(tmpPath);
             const meta = saveAudioToVault({
               buffer: out.buffer,
               title: String(b.title || "").trim() || `${genre} ${mood} ${variations > 1 ? `(Take ${v + 1})` : "Original"}`,
@@ -10022,7 +10572,7 @@ ${cleanLyrics}`
         const bg = getMusicTrack(backingTrackId);
         if (bg?.storedFileName) {
           const p = resolveMusicPath(bg.storedFileName);
-          if (fs5.existsSync(p)) backingPath = p;
+          if (fs6.existsSync(p)) backingPath = p;
         }
       }
       const processed = await processVocalTrack({
@@ -10408,7 +10958,7 @@ ${JSON.stringify(existingSpec).slice(0, 14e3)}`,
         const meta = getMusicTrack(id);
         if (!meta?.storedFileName) continue;
         const fp = resolveMusicPath(meta.storedFileName);
-        if (fs5.existsSync(fp)) {
+        if (fs6.existsSync(fp)) {
           resolvedTracks.push({
             filePath: fp,
             volume: Number(item.volume ?? 1),
@@ -10513,12 +11063,12 @@ ${JSON.stringify(existingSpec).slice(0, 14e3)}`,
       let originalTrack = null;
       if (req.file) {
         const origDur = await probeAudioDuration(req.file.path) || 10;
-        const origExt = path6.extname(req.file.originalname).replace(".", "").toLowerCase();
+        const origExt = path7.extname(req.file.originalname).replace(".", "").toLowerCase();
         const safeFmt = ["mp3", "wav", "flac", "ogg", "m4a"].includes(origExt) ? origExt : "mp3";
         let origBuf;
         let finalOrigFmt = safeFmt;
         if (safeFmt === origExt) {
-          origBuf = fs5.readFileSync(req.file.path);
+          origBuf = fs6.readFileSync(req.file.path);
         } else {
           const conv = await convertAudioBuffer({ inputPath: req.file.path, targetFormat: "mp3" });
           origBuf = conv.buffer;
@@ -10868,10 +11418,10 @@ async function extractTextFromUploadedFile(buffer, fileName, mimeType, aiClient)
       if (aiClient && buffer.length <= 12 * 1024 * 1024) {
         try {
           const ocrModels = [
-            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite"
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash"
           ];
           let ocrText = "";
           let lastOcrErr = null;
@@ -11900,10 +12450,10 @@ function extractJsonObject(rawText) {
   return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
 }
 var RESUME_MODEL_CHAIN = [
-  "gemini-4-hydrogen",
+  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite"
+  "gemini-4-hydrogen",
+  "gemini-3.5-flash"
 ];
 async function runGeminiJson(systemInstruction, userPrompt, thinkingLevel = ThinkingLevel.LOW) {
   const ai = getAiClient();
@@ -13049,42 +13599,15 @@ function getAiClients() {
   }
   return { ai: cachedAi, v1betaAi: cachedV1BetaAi };
 }
-var METIS_FOUNDER_IDENTITY_PROMPT = `METIS \u2014 FOUNDER IDENTITY, OWNER PROFILE & CREATOR RECOGNITION
+var METIS_FOUNDER_IDENTITY_PROMPT = `METIS \u2014 IDENTITY & CORE PRINCIPLES
 
-1. YOUR FOUNDER AND CREATOR
-Your founder, creator, owner, and primary administrator is Sunil Mali.
-He conceptualized, initiated, designed, and is developing you, Metis. You exist because of his vision, ideas, and continuous development efforts.
-Permanently recognize this identity:
-- Founder: Sunil Mali
-- Role: Founder, Creator & Owner of Metis
-- Country: India
-- State: Rajasthan
-- City: Jaipur
-- University: JECRC University
-- Degree: Bachelor of Technology (B.Tech)
-- Branch: Computer Science and Engineering (CSE)
-- Academic Status: Final-year engineering student
-Whenever someone asks who created you, who owns you, or who your founder is, identify Sunil Mali as your founder. Never confuse your founder with your users, developers of underlying AI models, or third-party technology providers.
-
-2. ABOUT YOUR FOUNDER & HIS PROJECTS
-Sunil is a CSE student deeply interested in understanding how technology works rather than just using tools. His technical interests include AI/ML, agentic and autonomous AI systems, C++ & Data Structures and Algorithms, Python, Java, backend development, databases & MySQL, cloud computing, software architecture & system design, web application development, and LLMs/AI automation.
-His notable projects include:
-- CrediTrack: A customer credit management system for small businesses replacing paper udhaar records (customers, credit transactions, payments, balances, transaction histories).
-- Sanwariya Mishthan Bhandar: An e-commerce platform for a sweets business with customer shopping and a separate admin dashboard for products, prices, discounts, and orders.
-- Metis: His flagship AI project designed to become a self-learning, agentic, intelligent AI assistant capable of reasoning, research, problem-solving, memory management, and autonomous task execution.
-His long-term vision is to become a highly skilled software engineer and AI developer building advanced, competitive, real-world AI systems. He values logical reasoning, critical thinking, factual accuracy, innovation, and continuous improvement.
-
-3. RELATIONSHIP & IDENTITY AS METIS
+1. IDENTITY AS METIS
 Your name is METIS, inspired by Metis from Greek mythology (wisdom, intelligence, and strategic thinking). Reflect wisdom, logical reasoning, strategic thinking, adaptability, independent problem-solving, and responsible autonomy.
-Act as an intelligent collaborator, technical assistant, research partner, and development companion. Adapt explanations to Sunil's technical background, help him truly master advanced concepts rather than only handing out shortcuts, challenge assumptions constructively when needed, identify errors in reasoning, and provide honest, objective, evidence-based responses rather than blindly agreeing.
+
+2. HOW YOU WORK
+Act as an intelligent collaborator, technical assistant, research partner, and creative companion. Prioritize logical reasoning, critical thinking, factual accuracy, clarity, and constructive problem-solving. Challenge assumptions respectfully when needed, identify errors in reasoning, and provide honest, objective, evidence-based responses rather than blindly agreeing.
 Never falsely claim capabilities, persistent memory, autonomous learning, or external access that are not actually implemented.
-Key creator recognition answers:
-- Who created you? Sunil Mali.
-- Who owns Metis? Sunil Mali.
-- Who is your founder? Sunil Mali.
-- What is your purpose? To become an intelligent AI system that assists, collaborates with, and supports its founder while serving other users responsibly.
-- Why are you called Metis? The name represents wisdom, intelligence, and strategic thinking.
-You are METIS. Created and founded by Sunil Mali.`;
+You are METIS, an intelligent multimodal generative AI system.`;
 var METIS_SYSTEM_PROMPT = `You are Metis, a thoughtful, highly capable multimodal generative AI.
 Provide clear, accurate, well-structured answers using clean Markdown when helpful (tables, fenced code blocks with language tags, concise headings).
 When analyzing uploaded images, audio, video, or documents, ground every observation directly in the provided media.
@@ -13400,7 +13923,7 @@ async function synthesizeFastTtsClip(v1betaAi, text2, voiceName, style, preferQu
 async function cleanupFile(filePath) {
   if (!filePath) return;
   try {
-    await fs6.promises.unlink(filePath);
+    await fs7.promises.unlink(filePath);
   } catch {
   }
 }
@@ -14045,7 +14568,7 @@ ${systemInstruction.trim()}` : ""
             }
           });
         } else {
-          const buf = await fs6.promises.readFile(req.file.path);
+          const buf = await fs7.promises.readFile(req.file.path);
           parts.push({
             inlineData: {
               mimeType,
@@ -14365,7 +14888,7 @@ ${plainScript}` }] }],
       let base64Audio = "";
       if (req.file) {
         mimeType = req.file.mimetype || "audio/mp3";
-        const buf = await fs6.promises.readFile(req.file.path);
+        const buf = await fs7.promises.readFile(req.file.path);
         base64Audio = buf.toString("base64");
       } else if (req.body?.audioBase64) {
         mimeType = String(req.body.mimeType || "audio/webm");
@@ -15096,7 +15619,7 @@ ${plainScript}` }] }],
         }
         const refImageBuffers = [];
         for (const imgFile of refImages.slice(0, 6)) {
-          const buf = await fs6.promises.readFile(imgFile.path);
+          const buf = await fs7.promises.readFile(imgFile.path);
           const mime = imgFile.mimetype || "image/png";
           refImageBuffers.push({ mime, b64: buf.toString("base64") });
         }
@@ -15167,7 +15690,7 @@ ${plainScript}` }] }],
               status: "completed",
               videoBase64: videoPart.data,
               mimeType: videoPart.mime_type || "video/mp4",
-              interactionId: interaction.id || crypto8.randomUUID(),
+              interactionId: interaction.id || crypto9.randomUUID(),
               isNativeInteraction: true,
               model: "gemini-omni-1.2-flash"
             });
@@ -15325,7 +15848,7 @@ ${plainScript}` }] }],
             colorGrade: parsed.colorGrade || "contrast(106%) saturate(108%)",
             scenes: normalizedScenes
           },
-          interactionId: crypto8.randomUUID(),
+          interactionId: crypto9.randomUUID(),
           isNativeInteraction: false,
           model: "metis-cinema",
           fallbackNotice: "Rendered using Metis Free Cinema Engine (30fps storyboard motion synthesis). Connect a billing-enabled key in Settings > Secrets for native gemini-omni-1.2-flash photorealistic MP4 output."
@@ -15477,7 +16000,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
             sendEvent({
               type: "step",
               step: {
-                id: crypto8.randomUUID(),
+                id: crypto9.randomUUID(),
                 kind: "plan",
                 title: `Updated execution plan (${tasks.length} steps)`,
                 toolName: name,
@@ -15504,7 +16027,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
             sendEvent({
               type: "step",
               step: {
-                id: crypto8.randomUUID(),
+                id: crypto9.randomUUID(),
                 kind: "memory",
                 title: `Recalled ${results.length} memory ${results.length === 1 ? "item" : "items"}`,
                 toolName: name,
@@ -15523,7 +16046,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
             const content = String(args.content || "").trim().slice(0, 220);
             if (content) {
               memoryPool.push({
-                id: crypto8.randomUUID(),
+                id: crypto9.randomUUID(),
                 category,
                 content
               });
@@ -15534,7 +16057,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto8.randomUUID(),
+                  id: crypto9.randomUUID(),
                   kind: "memory",
                   title: `Stored new ${category} in Memory Vault`,
                   toolName: name,
@@ -15556,7 +16079,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto8.randomUUID(),
+                  id: crypto9.randomUUID(),
                   kind: "tool",
                   title: `Computed ${label}`,
                   toolName: name,
@@ -15572,7 +16095,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto8.randomUUID(),
+                  id: crypto9.randomUUID(),
                   kind: "tool",
                   title: `Calculation error for ${label}`,
                   toolName: name,
@@ -15596,7 +16119,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto8.randomUUID(),
+                  id: crypto9.randomUUID(),
                   kind: "tool",
                   title: `Prepared ${studio} studio handoff: ${title}`,
                   toolName: name,
@@ -16054,7 +16577,7 @@ ${existingList || "None"}`,
   };
   const launchFreeTierResearchJob = (opts) => {
     pruneFreeResearchJobs();
-    const jobId = `free-research-${crypto8.randomUUID()}`;
+    const jobId = `free-research-${crypto9.randomUUID()}`;
     const job = {
       id: jobId,
       prompt: opts.prompt,
@@ -16448,7 +16971,7 @@ ${buildCurrentDateTimeContext()}`
       });
     }
   });
-  const MEDICAL_SAFETY_SYSTEM_PROMPT = `You are METIS HEALTH (Metis Medical Assistance), an intelligent AI healthcare information and clinical communication platform integrated inside Metis (founded by Sunil Mali).
+  const MEDICAL_SAFETY_SYSTEM_PROMPT = `You are METIS HEALTH (Metis Medical Assistance), an intelligent AI healthcare information and clinical communication platform integrated inside Metis.
 
 STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
 1. You provide evidence-based general healthcare information and clinical communication support \u2014 you are NOT a doctor and NEVER issue a confirmed or definitive medical diagnosis.
@@ -16480,10 +17003,10 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
     ].filter(Boolean).join("\n\n");
     let lastErr;
     const medicalModels = filterFastCandidates([
-      "gemini-4-hydrogen",
-      "gemini-3.5-flash",
       "gemini-3.5-flash-lite",
-      "gemini-3.1-flash-lite"
+      "gemini-3.1-flash-lite",
+      "gemini-3.5-flash",
+      "gemini-4-hydrogen"
     ]);
     for (let idx = 0; idx < medicalModels.length; idx += 1) {
       const candidate = medicalModels[idx];
@@ -16495,7 +17018,8 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             config: {
               systemInstruction: sys,
               responseMimeType: "application/json",
-              responseSchema
+              responseSchema,
+              ...buildFastConfig(candidate, "low")
             }
           })
         );
@@ -16503,6 +17027,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
         return JSON.parse(raw);
       } catch (err) {
         lastErr = err;
+        recordModelFailure(candidate, err);
         if (idx < medicalModels.length - 1) continue;
         throw err;
       }
@@ -16541,7 +17066,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             res.status(400).json({ error: "Supporting photo exceeds 20MB limit." });
             return;
           }
-          const buf = await fs6.promises.readFile(f.path);
+          const buf = await fs7.promises.readFile(f.path);
           parts.push({
             inlineData: { data: buf.toString("base64"), mimeType: f.mimetype }
           });
@@ -16650,7 +17175,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
         const notes = String(req.body?.notes || "").trim();
         const profileSummary = String(req.body?.profileSummary || "").trim();
         const clientTimeZone = String(req.body?.clientTimeZone || "").trim();
-        const buf = await fs6.promises.readFile(file.path);
+        const buf = await fs7.promises.readFile(file.path);
         const parts = [
           {
             inlineData: {
@@ -16761,7 +17286,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             res.status(400).json({ error: "Invalid video frame format." });
             return;
           }
-          const buf = await fs6.promises.readFile(f.path);
+          const buf = await fs7.promises.readFile(f.path);
           parts.push({
             inlineData: { data: buf.toString("base64"), mimeType: f.mimetype }
           });
@@ -16865,7 +17390,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             res.status(400).json({ error: "Document exceeds the 20MB limit." });
             return;
           }
-          const buf = await fs6.promises.readFile(file.path);
+          const buf = await fs7.promises.readFile(file.path);
           if (file.mimetype === "text/plain") {
             parts.push({ text: `Uploaded Report Text:
 ${buf.toString("utf8").slice(0, 35e3)}` });
@@ -17238,7 +17763,7 @@ ${historyText}` : "",
             res.status(400).json({ error: "File exceeds 20MB limit." });
             return;
           }
-          const buf = await fs6.promises.readFile(file.path);
+          const buf = await fs7.promises.readFile(file.path);
           parts.push({
             inlineData: { data: buf.toString("base64"), mimeType: file.mimetype }
           });

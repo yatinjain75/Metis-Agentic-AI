@@ -86,10 +86,10 @@ function getMusicTtsClient(): GoogleGenAI {
 }
 
 const MUSIC_TEXT_MODELS = [
+  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
+  "gemini-3.5-flash",
   "gemini-4-hydrogen",
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
 ];
 
 function wrapPcmToWavBuffer(pcmBuffer: Buffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16): Buffer {

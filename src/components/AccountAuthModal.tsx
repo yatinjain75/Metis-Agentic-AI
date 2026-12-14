@@ -18,6 +18,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   checkUsernameAvailableApi,
   completeAccountSetupApi,
+  fetchOtpStatusApi,
   requestLoginOtpApi,
   requestSignupOtpApi,
   syncGoogleAccountApi,
@@ -84,6 +85,18 @@ export function AccountAuthModal({
   const [busy, setBusy] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [otpConfigured, setOtpConfigured] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void fetchOtpStatusApi().then((res) => {
+      if (!cancelled) setOtpConfigured(res.configured);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (otpCooldown <= 0) return;
@@ -734,6 +747,20 @@ export function AccountAuthModal({
                     />
                   </div>
                 </div>
+              )}
+
+              {!otpConfigured && !error && (
+                <p
+                  role="status"
+                  className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/25 text-xs text-amber-800 dark:text-amber-200 leading-relaxed"
+                >
+                  Email OTP delivery is not configured on this server yet (add{" "}
+                  <code className="font-mono">RESEND_API_KEY</code> or{" "}
+                  <code className="font-mono">SMTP_*</code> in{" "}
+                  <code className="font-mono">.env</code>). Use{" "}
+                  <strong>Continue with Google</strong> or{" "}
+                  <strong>Continue without login</strong> below.
+                </p>
               )}
 
               {otpNotice && !error && (

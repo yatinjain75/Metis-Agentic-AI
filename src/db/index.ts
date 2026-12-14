@@ -26,6 +26,10 @@ export function isSqlConfigured(): boolean {
   );
 }
 
+export function isAccountStoreConfigured(): boolean {
+  return isSqlConfigured() || !process.env.VERCEL;
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
     const connStr = getConnectionString();
