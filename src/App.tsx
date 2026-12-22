@@ -754,9 +754,9 @@ export default function App() {
   );
 
   return (
-    <div className="h-[100dvh] w-screen overflow-hidden flex bg-[#F6F6F4] dark:bg-[#0B0D10] text-[#14171D] dark:text-[#F2F3F5]">
+    <div className="metis-app-shell flex bg-[#F6F6F4] dark:bg-[#0B0D10] text-[#14171D] dark:text-[#F2F3F5]">
       {/* Desktop Left Rail */}
-      <aside className="hidden lg:block w-[264px] shrink-0 h-full">
+      <aside className="hidden lg:block w-[264px] shrink-0 h-full metis-safe-sidebar">
         {sidebarContent}
       </aside>
 
@@ -768,7 +768,7 @@ export default function App() {
             onClick={() => setMobileNavOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-[272px] max-w-[82vw] h-full">
+          <aside className="relative z-10 w-[272px] max-w-[85vw] h-full metis-safe-sidebar bg-[#F6F6F4] dark:bg-[#0B0D10]">
             {sidebarContent}
           </aside>
         </div>
@@ -777,43 +777,45 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 h-full">
         {/* Clean Top Workspace Bar */}
-        <header className="shrink-0 h-14 px-4 sm:px-6 border-b border-neutral-200 dark:border-white/8 flex items-center justify-between gap-4 bg-[#F6F6F4]/90 dark:bg-[#0B0D10]/90 backdrop-blur-sm">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="shrink-0 min-h-14 py-2 metis-safe-header border-b border-neutral-200 dark:border-white/8 flex items-center justify-between gap-2 sm:gap-4 bg-[#F6F6F4]/90 dark:bg-[#0B0D10]/90 backdrop-blur-sm">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open menu"
-              className="lg:hidden p-2 -ml-2 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-white/10 cursor-pointer"
+              className="lg:hidden p-2 -ml-1.5 sm:-ml-2 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-white/10 shrink-0 cursor-pointer"
             >
               <Menu className="w-5 h-5" />
             </button>
 
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="font-editorial font-semibold text-neutral-900 dark:text-white whitespace-nowrap shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 text-sm min-w-0">
+              <span className="hidden sm:inline font-editorial font-semibold text-neutral-900 dark:text-white whitespace-nowrap shrink-0">
                 Metis
               </span>
               <span
-                className="text-neutral-400 dark:text-neutral-600"
+                className="hidden sm:inline text-neutral-400 dark:text-neutral-600"
                 aria-hidden="true"
               >
                 /
               </span>
-              <span className="text-neutral-600 dark:text-neutral-300 font-medium truncate">
+              <span className="text-neutral-800 sm:text-neutral-600 dark:text-neutral-100 sm:dark:text-neutral-300 font-semibold sm:font-medium truncate">
                 {activeStudioLabel}
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <AndroidServerConfigButton />
             <PWAInstallButton />
             <button
               type="button"
               onClick={() => setGalleryOpen(true)}
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] hover:border-amber-600/40 dark:hover:border-[#E5A93B]/40 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              aria-label="Asset Vault"
+              title="Asset Vault"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] hover:border-amber-600/40 dark:hover:border-[#E5A93B]/40 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Archive className="w-3.5 h-3.5 text-amber-700 dark:text-[#E5A93B]" />
-              <span>Asset Vault</span>
+              <Archive className="w-3.5 h-3.5 text-amber-700 dark:text-[#E5A93B] shrink-0" />
+              <span className="hidden sm:inline">Asset Vault</span>
               {assets.length > 0 && (
                 <span className="font-mono text-[11px] text-neutral-500 tabular-nums">
                   {assets.length}
@@ -841,7 +843,7 @@ export default function App() {
                 type="button"
                 onClick={() => setProfileModalOpen(true)}
                 aria-label="Open account profile"
-                className="inline-flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-lg border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] hover:border-[#1D4ED8]/50 dark:hover:border-cyan-400/50 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-2 pl-1.5 pr-1.5 sm:pr-2.5 py-1 rounded-lg border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] hover:border-[#1D4ED8]/50 dark:hover:border-cyan-400/50 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span className="w-6 h-6 rounded-md bg-[#1D4ED8] text-white text-[11px] font-semibold inline-flex items-center justify-center uppercase shrink-0">
                   {(accountUser.displayName || accountUser.email || "U")
@@ -858,9 +860,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAuthModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                aria-label="Sign In"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <LogIn className="w-3.5 h-3.5" />
+                <LogIn className="w-3.5 h-3.5 shrink-0" />
                 <span>Sign In</span>
               </button>
             )}
@@ -868,7 +871,7 @@ export default function App() {
         </header>
 
         {/* Active Studio Viewport */}
-        <main className="flex-1 min-h-0 overflow-hidden">
+        <main className="flex-1 min-h-0 overflow-hidden metis-safe-main">
           {activeTab === "dialogue" && (
             <DialogueStudio
               session={activeSession}

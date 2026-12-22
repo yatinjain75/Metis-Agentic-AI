@@ -1127,7 +1127,7 @@ export function ImageEditorStudio({
       </div>
 
       {/* Main Split Workspace: Canvas Stage + Pro Inspector */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_370px] overflow-hidden">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_370px] overflow-y-auto lg:overflow-hidden">
         {/* Left/Center Darkroom Viewport */}
         <section className="relative flex flex-col min-h-[340px] lg:min-h-0 bg-neutral-200/60 dark:bg-[#07090C] overflow-hidden">
           {/* Brush Mask Sub-Bar */}
