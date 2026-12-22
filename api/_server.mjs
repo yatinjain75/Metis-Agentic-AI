@@ -14189,10 +14189,17 @@ function buildApiRouter() {
     if (origin && (/^https?:\/\/localhost(:\d+)?$/i.test(origin) || /^capacitor:\/\/localhost$/i.test(origin) || /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin) || /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) || process.env.ALLOWED_ORIGIN && origin === process.env.ALLOWED_ORIGIN)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
-      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS"
+      );
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization"
+        "Content-Type, Authorization, X-Requested-With"
+      );
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Disposition, Content-Length, Content-Type, X-Metis-Validated, X-Metis-Sha256"
       );
     }
     if (req.method === "OPTIONS") {

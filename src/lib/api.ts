@@ -18,8 +18,10 @@ export interface ApiErrorInfo {
 }
 
 const NATIVE_API_BASE_STORAGE_KEY = "metis_android_api_base_url_v1";
-const DEFAULT_NATIVE_API_BASE =
-  "https://ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app";
+const LEGACY_DEAD_NATIVE_API_HOSTS = new Set([
+  "ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app",
+]);
+const DEFAULT_NATIVE_API_BASE = "https://metisagenticai.vercel.app";
 
 const RAW_BUILD_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(
   /\/+$/,
@@ -41,6 +43,15 @@ export function getApiBaseUrl(): string {
       .trim()
       .replace(/\/+$/, "");
     if (saved && /^https?:\/\//i.test(saved)) {
+      try {
+        const host = new URL(saved).hostname.toLowerCase();
+        if (LEGACY_DEAD_NATIVE_API_HOSTS.has(host)) {
+          localStorage.removeItem(NATIVE_API_BASE_STORAGE_KEY);
+          return getDefaultNativeApiBaseUrl();
+        }
+      } catch {
+        // Ignore malformed URL parse and fall through
+      }
       return saved;
     }
   } catch {

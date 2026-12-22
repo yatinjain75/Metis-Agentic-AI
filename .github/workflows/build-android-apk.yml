@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: "Deployed Metis backend URL (e.g. https://your-app.vercel.app or Cloud Run URL)"
+        description: "Deployed Metis backend URL (e.g. https://metisagenticai.vercel.app or Cloud Run URL)"
         required: false
-        default: "https://ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app"
+        default: "https://metisagenticai.vercel.app"
   push:
     branches: [main, master]
 
@@ -21,20 +21,19 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build web bundle and sync Android project
         env:
-          VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app' }}
+          VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://metisagenticai.vercel.app' }}
           CAPACITOR_SERVER_URL: ${{ vars.CAPACITOR_SERVER_URL || '' }}
         run: |
           npm run build
